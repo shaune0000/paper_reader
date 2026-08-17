@@ -1,0 +1,4 @@
+[api]
+key=your_zulip_bot_api_key_here
+email=YourBot-bot@your-zulip-domain.example.com
+site=https://your-zulip-domain.example.com

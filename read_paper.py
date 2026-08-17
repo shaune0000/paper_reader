@@ -1,60 +1,31 @@
-import os, logging, argparse
-from logging.handlers import TimedRotatingFileHandler
-from datetime import date, datetime, timedelta, timezone
-import sqlite3
-import time, json
-from pathlib import Path
+import os, argparse
+import json
+import re
+from datetime import datetime
 from dotenv import load_dotenv
 load_dotenv()
-import random, hashlib
 
+from logging_config import setup_logger
 from gpt4o_technical_analyst import sumarize_paper, load_paper
-from database import create_connection, create_table, insert_paper, get_paper
-from zulip_handler import post_to_zulip, handle_zulip_messages
+from database import (create_connection, create_table, insert_paper, get_paper,
+                      record_paper_failure, should_skip_paper)
+from formatting import json_to_md
+from grab_huggingface import download_pdf
+from zulip_handler import post_to_zulip, normalize_topic
 
-import requests
-# 
+#
 # logger init
 #
 
-logger = logging.getLogger("Reading papers")
-logger.setLevel(logging.INFO)    
+logger = setup_logger('read_paper.log')
+
+# 論文處理失敗後的最大重試次數，超過即不再嘗試
+MAX_RETRY = 3
 
 
 '''
 Utility Functions
 '''
-
-def download_pdf(url, filename):
-    if os.path.exists(filename):
-        logger.info(f'pdf已存在: {filename}')
-        return filename
-    
-    response = requests.get(url)
-    if response.status_code == 200:
-        with open(filename, 'wb') as f:
-            f.write(response.content)
-        logger.info(f"Downloaded: {filename}")
-    else:
-        error_message = f"Failed to download: {url}. Status code: {response.status_code}"
-        logger.error(error_message)
-        raise Exception(error_message)
-
-    return filename
-
-def json_to_md(json_content, pdf_link):
-    str = f'> ### {json_content["標題"]}\n'
-    str += f'> [pdf]({pdf_link})\n\n'
-    str += f'>#### 主題: {json_content["主題"]}\n\n'
-    abstracts = '\n> - '.join(json_content["摘要"])
-    str += f'>#### 摘要: \n> - {abstracts}\n\n'
-    str += f'> {json_content["分析"]}\n\n'
-    str += f'> {json_content["結論"]}\n\n'
-
-    return str
-
-
-import re
 
 def extract_id_from_pdf_link(pdf_link):
     # 嘗試匹配 /NNNN.NNNNN 格式，不限於 .pdf 結尾
@@ -82,16 +53,12 @@ def write_md_file(paper_id, md_content):
     return file_name
 
 def download_pdf_if_not_exists(pdf_link, target_path):
-    if os.path.exists(target_path):
-        logger.info(f"PDF 文件已存在：{target_path}")
-        return target_path
-    
-    # 確保目標目錄存在
+    """下載 PDF（沿用 grab_huggingface.download_pdf 的重試邏輯）。"""
     os.makedirs(os.path.dirname(target_path), exist_ok=True)
-    
-    # 下載 PDF
+
     pdf_filename = download_pdf(pdf_link, target_path)
-    logger.info(f"已下載 PDF 文件：{pdf_filename}")
+    if not pdf_filename:
+        raise RuntimeError(f"PDF 下載失敗: {pdf_link}")
     return pdf_filename
 
 def write_error(information):
@@ -123,128 +90,100 @@ def write_error(information):
     
     logger.info(f"錯誤信息已寫入：{log_file}")
 
+def _remove_broken_pdf(paper):
+    """刪除疑似損壞的 PDF，讓下次重試能重新下載。"""
+    local_pdf = paper.get('local_pdf', '')
+    try:
+        if local_pdf and os.path.exists(local_pdf):
+            os.remove(local_pdf)
+            logger.info(f"已刪除損壞的 PDF 文件: {local_pdf}")
+    except OSError as e:
+        logger.error(f"無法刪除 PDF 文件 {local_pdf}: {e}")
+
+
+def _handle_failure(conn, paper, paper_id, error_type, error_msg, remove_pdf=False):
+    """記錄失敗到 error.log 與資料庫，讓重試上限能真正生效。"""
+    logger.error(f"Paper {paper_id}: {error_msg}")
+    write_error({
+        "error_type": error_type,
+        "message": error_msg,
+        "pdf_link": paper.get('pdf_link', 'Unknown'),
+        "title": paper.get('title', 'Unknown'),
+        "file_path": paper.get('local_pdf', 'Unknown'),
+    })
+    try:
+        record_paper_failure(conn, paper, error_msg)
+    except Exception as e:
+        logger.error(f"無法記錄失敗狀態 {paper_id}: {type(e).__name__} - {e}")
+    if remove_pdf:
+        _remove_broken_pdf(paper)
+
+
 def read_paper(zulip, papers_data):
 
     with create_connection() as conn:
-    
+
         create_table(conn)
-    
+
         md_files = []
         for paper in papers_data:
             logger.info(f"start to read paper: {paper['title']}")
 
             paper_id = extract_id_from_pdf_link(paper['pdf_link'])
-                        
+
             if not paper_id:
+                # 沒有 ID 就無法寫進資料庫，只能記到 error.log
                 logger.warning(f"無法從 PDF 連結提取 ID: {paper['pdf_link']}")
-                write_error(
-                    {
-                        "message": f"無法從 PDF 連結提取 ID: {paper['pdf_link']}",
-                        "pdf_link": paper['pdf_link'],
-                        "title": paper['title']
-                    }
-                )
-                continue            
+                write_error({
+                    "message": f"無法從 PDF 連結提取 ID: {paper['pdf_link']}",
+                    "pdf_link": paper['pdf_link'],
+                    "title": paper['title'],
+                })
+                continue
 
-            existing_paper = get_paper(conn, paper_id)
-            if not existing_paper:
+            paper['id'] = paper_id
 
-                # download pdf
-                paper['id'] = paper_id
-                
-                # 檢查並下載 PDF
-                pdf_target_path = f"./paper_pdf/{paper_id}.pdf"
-                try:
-                    pdf_filename = download_pdf_if_not_exists(paper['pdf_link'], pdf_target_path)
-                except Exception as e:
-                    write_error(
-                        {
-                            "message": f"下載檔案錯誤: {e}",
-                            "pdf_link": paper['pdf_link'],
-                            "title": paper['title']
-                        }
-                    )
-                    continue
+            if should_skip_paper(get_paper(conn, paper_id), paper_id, MAX_RETRY):
+                continue
 
+            try:
+                pdf_filename = download_pdf_if_not_exists(
+                    paper['pdf_link'], f"./paper_pdf/{paper_id}.pdf")
                 paper['local_pdf'] = pdf_filename
 
-                try:
-                    texts, docs = load_paper(pdf_filename)
-                    llm_res = sumarize_paper(texts, docs, paper['title'])
-                    logger.info(json.dumps(llm_res, ensure_ascii=False))
-                    md_content = json_to_md(llm_res, paper['pdf_link'])
+                _, docs = load_paper(pdf_filename)
+                llm_res = sumarize_paper(docs, paper['title'])
+                logger.info(json.dumps(llm_res, ensure_ascii=False))
+                md_content = json_to_md(llm_res, paper['pdf_link'])
 
-                    # 寫入 Markdown 文件
-                    md_file = write_md_file(paper_id, md_content)
+                md_file = write_md_file(paper_id, md_content)
 
-                    paper['summary'] = json.dumps(llm_res, ensure_ascii=False)
-                    zulip_topic = f'{llm_res["短標題"]}'
-                    if zulip:
-                        post_to_zulip(zulip_topic, md_content)
-                    paper['zulip_topic'] = zulip_topic
+                paper['summary'] = json.dumps(llm_res, ensure_ascii=False)
+                # 先正規化再存，確保與 Zulip 實際使用的 topic 一致，否則問答查不到論文
+                zulip_topic = normalize_topic(llm_res["短標題"])
+                if zulip:
+                    post_to_zulip(zulip_topic, md_content)
+                paper['zulip_topic'] = zulip_topic
+                paper['status'] = 'completed'
 
-                    insert_paper(conn, paper)
+                insert_paper(conn, paper)
 
-                    md_files.append(md_file)
-                    logger.info(f"Successfully processed paper: {paper_id}")
-                except FileNotFoundError as e:
-                    error_msg = f"PDF 文件不存在: {pdf_filename}"
-                    logger.error(f"{error_msg} - {e}")
-                    write_error({
-                        "error_type": "FileNotFoundError",
-                        "message": error_msg,
-                        "pdf_link": paper['pdf_link'],
-                        "title": paper.get('title', 'Unknown'),
-                        "file_path": paper.get('local_pdf', 'Unknown')
-                    })
-                except KeyError as e:
-                    error_msg = f"缺少必要欄位 {e}"
-                    logger.error(f"Paper {paper_id}: {error_msg}")
-                    write_error({
-                        "error_type": "KeyError",
-                        "message": error_msg,
-                        "pdf_link": paper.get('pdf_link', 'Unknown'),
-                        "title": paper.get('title', 'Unknown'),
-                        "file_path": paper.get('local_pdf', 'Unknown')
-                    })
-                except ValueError as e:
-                    error_msg = f"資料格式錯誤: {e}"
-                    logger.error(f"Paper {paper_id}: {error_msg}")
-                    write_error({
-                        "error_type": "ValueError",
-                        "message": error_msg,
-                        "pdf_link": paper.get('pdf_link', 'Unknown'),
-                        "title": paper.get('title', 'Unknown'),
-                        "file_path": paper.get('local_pdf', 'Unknown')
-                    })
-                    # 嘗試刪除可能損壞的 PDF 文件
-                    try:
-                        if os.path.exists(paper.get('local_pdf', '')):
-                            os.remove(paper['local_pdf'])
-                            logger.info(f"已刪除損壞的 PDF 文件: {paper['local_pdf']}")
-                    except Exception as delete_error:
-                        logger.error(f"無法刪除 PDF 文件 {paper.get('local_pdf', 'Unknown')}: {delete_error}")
-                except Exception as e:
-                    error_msg = f"處理論文時發生未預期的錯誤: {type(e).__name__} - {e}"
-                    logger.error(f"Paper {paper_id}: {error_msg}")
-                    logger.exception("Full traceback:")
-                    write_error({
-                        "error_type": type(e).__name__,
-                        "message": error_msg,
-                        "pdf_link": paper.get('pdf_link', 'Unknown'),
-                        "title": paper.get('title', 'Unknown'),
-                        "file_path": paper.get('local_pdf', 'Unknown')
-                    })
-                    # 嘗試刪除可能有問題的 PDF 文件
-                    try:
-                        if os.path.exists(paper.get('local_pdf', '')):
-                            os.remove(paper['local_pdf'])
-                            logger.info(f"已刪除錯誤的 PDF 文件: {paper['local_pdf']}")
-                    except Exception as delete_error:
-                        logger.error(f"無法刪除 PDF 文件 {paper.get('local_pdf', 'Unknown')}: {delete_error}")
-
-                    continue
-
+                md_files.append(md_file)
+                logger.info(f"Successfully processed paper: {paper_id}")
+            except FileNotFoundError as e:
+                _handle_failure(conn, paper, paper_id, "FileNotFoundError",
+                                f"PDF 文件不存在: {e}")
+            except KeyError as e:
+                _handle_failure(conn, paper, paper_id, "KeyError",
+                                f"缺少必要欄位 {e}")
+            except ValueError as e:
+                _handle_failure(conn, paper, paper_id, "ValueError",
+                                f"資料格式錯誤: {e}", remove_pdf=True)
+            except Exception as e:
+                logger.exception("Full traceback:")
+                _handle_failure(conn, paper, paper_id, type(e).__name__,
+                                f"處理論文時發生未預期的錯誤: {type(e).__name__} - {e}",
+                                remove_pdf=True)
 
         logger.info(f'{len(md_files)} papers have been read!!!')
 
@@ -252,7 +191,8 @@ def read_paper(zulip, papers_data):
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Fetch daily papers and summarize content.")
-    parser.add_argument('--zulip', type=bool, help='disable zulip', default=True)
+    parser.add_argument('--zulip', action=argparse.BooleanOptionalAction, default=True,
+                        help='是否發布到 Zulip（使用 --no-zulip 停用）')
     parser.add_argument('--json_file', type=str, help='papers file path', default=None)
     # parser.add_argument('--notify', action='store_true', help='Send analysis report to line notify')        
     # parser.add_argument('--warpcast', action='store_true', help='post analysis report to warpcast')        

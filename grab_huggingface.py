@@ -1,16 +1,21 @@
 import json
 import os
+import time
+import hashlib
+from datetime import date, datetime
+from urllib.parse import urlparse
+
 import requests
 from bs4 import BeautifulSoup
-from datetime import date, datetime, timedelta, timezone
-import time
-from urllib.parse import urlparse
-import requests
-import logging, hashlib
 from dotenv import load_dotenv
 load_dotenv()
 
-logger = logging.getLogger("Huggingface daily papers")
+from logging_config import get_logger
+
+logger = get_logger()
+
+HF_PAPERS_URL = "https://huggingface.co/papers"
+HF_API_PAPER_URL = "https://huggingface.co/api/papers/{paper_id}"
 
 if not os.path.exists('./huggingface_dailypaper'):
     os.mkdir('./huggingface_dailypaper')
@@ -18,7 +23,7 @@ if not os.path.exists('./huggingface_dailypaper'):
 if not os.path.exists('./paper_pdf'):
     os.mkdir('./paper_pdf')
 
-def fetch_huggingface_dailypapers(url = "https://huggingface.co/papers"):
+def fetch_huggingface_dailypapers(url = HF_PAPERS_URL):
     """
     從 Hugging Face 抓取每日論文頁面
 
@@ -96,89 +101,123 @@ def download_pdf(url, filename):
 
     return filename
 
-def parse_date(html_content):
-    soup = BeautifulSoup(html_content, 'html.parser')
-    
-    page_title = soup.title.string if soup.title else "Daily Papers - Hugging Face"
-    
-    date_elem = soup.find('time')
-    date = date_elem['datetime'].split('T')[0] if date_elem else str(datetime.now().date())
+def fetch_paper_metadata(paper_id):
+    """
+    從 Hugging Face 官方 API 取得單篇論文的完整 metadata。
 
-    return date
+    網頁本身是 SSR + client hydration 混合，作者清單、摘要、upvotes 多半不在靜態 HTML
+    中（實測：作者僅約 3/11 篇可抓、摘要 0/11），因此改由 API 補齊這些欄位。
 
-def parse_html_to_json(html_content):
+    Args:
+        paper_id: arXiv 論文 ID，例如 "2608.14290"
+
+    Returns:
+        dict: API 回傳的 metadata，失敗時回傳 None
+    """
+    url = HF_API_PAPER_URL.format(paper_id=paper_id)
+    try:
+        response = requests.get(url, timeout=15)
+        if response.status_code == 200:
+            return response.json()
+        logger.warning(f"HF API returned {response.status_code} for paper {paper_id}")
+    except requests.exceptions.RequestException as e:
+        logger.warning(f"HF API request failed for paper {paper_id}: {e}")
+    except ValueError as e:
+        logger.warning(f"HF API returned invalid JSON for paper {paper_id}: {e}")
+    return None
+
+
+def extract_papers_from_html(html_content):
+    """
+    從每日論文頁面的 HTML 取出論文 ID 與標題。
+
+    只解析 HTML 中最穩定的部分（<article> 內 h3 的 /papers/{id} 連結），其餘欄位
+    交由 fetch_paper_metadata() 從 API 取得。
+
+    Returns:
+        list[dict]: 每篇含 id / title / link / pdf_link / comments
+    """
     soup = BeautifulSoup(html_content, 'html.parser')
-    
-    page_title = soup.title.string if soup.title else "Daily Papers - Hugging Face"
-    
-    date_elem = soup.find('time')
-    date = date_elem['datetime'].split('T')[0] if date_elem else str(datetime.now().date())
 
     papers = []
     for article in soup.find_all('article'):
-        paper = {}
-        
         title_elem = article.find('h3')
-        if title_elem and title_elem.a:
-            paper['title'] = title_elem.a.text.strip()
-            paper['link'] = f"https://huggingface.co{title_elem.a['href']}"
-            
-            # 解析链接以获取论文ID
-            parsed_url = urlparse(paper['link'])
-            paper_id = parsed_url.path.split('/')[-1]
-            
-            paper['id'] = paper_id
-            # 构造arXiv PDF链接
-            paper['pdf_link'] = f"https://arxiv.org/pdf/{paper_id}.pdf"
-            
-            # 下载PDF
-            pdf_filename = download_pdf(paper['pdf_link'], f"./paper_pdf/{paper_id}.pdf")
-            paper['local_pdf'] = pdf_filename
-        
-        authors = article.find_all('li', class_='text-gray-600')
-        paper['authors'] = [author.text.strip() for author in authors if author.text.strip()]
-        
-        paper['publishedAt'] = article.find('time')['datetime'] if article.find('time') else None
-        summary_elem = article.find('p', class_='line-clamp-3')
-        paper['summary'] = summary_elem.text.strip() if summary_elem else None
+        if not (title_elem and title_elem.a and title_elem.a.get('href')):
+            continue
 
-        upvotes_elem = article.find('div', class_='leading-none')
-        if upvotes_elem:
-            try:
-                paper['upvotes'] = int(upvotes_elem.text.strip())
-            except ValueError:
-                paper['upvotes'] = 0
-        else:
-            paper['upvotes'] = 0
+        link = f"https://huggingface.co{title_elem.a['href']}"
+        paper_id = urlparse(link).path.split('/')[-1]
+        if not paper_id:
+            continue
 
+        # 單篇 API 不提供留言數，只能從頁面取得
         comments_elem = article.find('a', href=lambda x: x and '#community' in x)
-        if comments_elem:
-            try:
-                paper['comments'] = int(comments_elem.text.strip())
-            except ValueError:
-                paper['comments'] = 0
+        try:
+            comments = int(comments_elem.text.strip()) if comments_elem else 0
+        except ValueError:
+            comments = 0
+
+        papers.append({
+            'id': paper_id,
+            'title': title_elem.a.text.strip(),
+            'link': link,
+            'pdf_link': f"https://arxiv.org/pdf/{paper_id}.pdf",
+            'comments': comments,
+        })
+
+    return papers
+
+
+def parse_html_to_json(html_content):
+    """
+    解析每日論文頁面並以 API metadata 補齊各欄位。
+
+    此函式為純解析（不會下載 PDF）；PDF 下載改由呼叫端在實際需要處理該篇論文時觸發。
+    """
+    soup = BeautifulSoup(html_content, 'html.parser')
+    page_title = soup.title.string if soup.title else "Daily Papers - Hugging Face"
+
+    papers = extract_papers_from_html(html_content)
+    if not papers:
+        logger.error("No papers found in HTML; page structure may have changed")
+
+    published_dates = []
+    for paper in papers:
+        metadata = fetch_paper_metadata(paper['id'])
+        if metadata:
+            paper['title'] = metadata.get('title') or paper['title']
+            paper['authors'] = [a.get('name') for a in metadata.get('authors', []) if a.get('name')]
+            paper['publishedAt'] = metadata.get('submittedOnDailyAt') or metadata.get('publishedAt')
+            paper['summary'] = metadata.get('summary')
+            paper['upvotes'] = metadata.get('upvotes', 0)
+            if paper['publishedAt']:
+                published_dates.append(paper['publishedAt'][:10])
         else:
-            paper['comments'] = 0
+            # API 不可用時保留 HTML 抓到的最小欄位集，主流程只需要 id/title/link/pdf_link
+            logger.warning(f"Falling back to HTML-only metadata for paper {paper['id']}")
+            paper.setdefault('authors', [])
+            paper.setdefault('publishedAt', None)
+            paper.setdefault('summary', None)
+            paper.setdefault('upvotes', 0)
+            paper.setdefault('comments', 0)
 
-        papers.append(paper)
+    date = max(published_dates) if published_dates else str(datetime.now().date())
 
-    result = {
+    return {
         "pageTitle": page_title,
         "date": date,
         "papers": papers
     }
 
-    # return json.dumps(result, ensure_ascii=False, indent=2)
-    return result
-
 def parse_data_to_json(data, hash):
     
+    # data 可以是 HTML 字串本身，也可以是存放 HTML 的檔案路徑
     html_content = data
-    try: 
-        # 读取txt文件
+    try:
         with open(data, 'r', encoding='utf-8') as file:
             html_content = file.read()
-    except:
+    except (OSError, ValueError):
+        # 不是可開啟的路徑（含字串過長觸發的 ValueError），視為 HTML 內容
         html_content = data
 
     # 解析HTML并生成JSON

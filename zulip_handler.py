@@ -1,16 +1,33 @@
 import threading
 from database import create_connection, get_paper_by_zulip_topic
 from gpt4o_technical_analyst import get_paper_embedding_db, answer_question
-import logging
+from logging_config import get_logger
 import zulip
 from datetime import datetime, timezone
 import re
 import os
 
-logger = logging.getLogger("Huggingface daily papers")
+logger = get_logger()
+
+# Zulip 伺服器端的 topic 長度上限；超過會被截斷
+MAX_TOPIC_LENGTH = 60
 
 # 初始化 Zulip 客戶端
 zulip_client = None
+
+
+def normalize_topic(topic):
+    """
+    將 topic 正規化成 Zulip 實際會使用的形式。
+
+    Zulip 會把超過 MAX_TOPIC_LENGTH 的 topic 截斷。若資料庫存的是未截斷的版本，
+    get_paper_by_zulip_topic() 就永遠比對不到，該篇論文的問答功能會直接失效。
+    因此發送前與寫入資料庫前都必須先經過這裡。
+    """
+    topic = ' '.join((topic or '').split())
+    if len(topic) > MAX_TOPIC_LENGTH:
+        topic = topic[:MAX_TOPIC_LENGTH].rstrip()
+    return topic
 
 try:
     # 從環境變數讀取是否禁用 SSL 驗證（用於自簽名證書）
@@ -48,7 +65,7 @@ def post_to_zulip(topic, content):
     request = {
         "type": "stream",
         "to": "Paper_Reader",
-        "topic": topic,
+        "topic": normalize_topic(topic),
         "content": content,
     }
 
@@ -110,6 +127,10 @@ def handle_zulip_messages():
                         new_question = match.group(2).strip()
                     else:
                         new_question = content.split('```')[-1].strip()
+
+                    if not new_question:
+                        logger.warning(f'{topic}: 無法從訊息中解析出問題，略過')
+                        return
                 else:
                     logger.info(f'receive a message, but not the question for bot')
                     return
@@ -133,7 +154,8 @@ def handle_zulip_messages():
                         return
                     else:
                         # 步骤3: 使用 answer_question 获取答案
-                        answer = answer_question(db, content, paper_title)
+                        # 只送出解析後的新問題，避免引用區塊（bot 上一則的完整摘要）汙染檢索
+                        answer = answer_question(db, new_question, paper_title)
                         response = answer #f"关于论文 '{paper_title}' 的回答：\n\n{answer}"
 
                 # 构造引用回复

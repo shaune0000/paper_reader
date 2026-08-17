@@ -1,9 +1,9 @@
 import sqlite3
 from datetime import datetime
 from contextlib import contextmanager
-import logging
+from logging_config import get_logger
 
-logger = logging.getLogger("Huggingface daily papers")
+logger = get_logger()
 
 
 '''
@@ -111,9 +111,18 @@ def insert_paper(conn, paper):
     conn.commit()
 
 def get_paper(conn, paper_id):
+    """
+    取得單篇論文記錄。
+
+    Returns:
+        dict: 論文記錄（含 status / retry_count）；不存在時回傳 None
+    """
     cursor = conn.cursor()
     cursor.execute('SELECT * FROM papers WHERE id = ?', (paper_id,))
-    return cursor.fetchone()
+    result = cursor.fetchone()
+    if result:
+        return dict(zip([column[0] for column in cursor.description], result))
+    return None
 
 def get_all_papers(conn):
     cursor = conn.cursor()
@@ -155,6 +164,74 @@ def update_paper_status(conn, paper_id, status, error_message=None):
         ''', (status, now, paper_id))
 
     conn.commit()
+
+def should_skip_paper(existing_paper, paper_id, max_retry=3):
+    """
+    判斷論文是否應略過處理。
+
+    已成功處理的論文不重做；失敗過的論文允許重試，但超過 max_retry 後放棄，
+    避免壞掉的 PDF 每輪都重新消耗一次下載與 API 額度。
+
+    Args:
+        existing_paper: get_paper() 的回傳值（dict 或 None）
+        paper_id: 論文 ID，僅用於日誌
+        max_retry: 最大重試次數
+
+    Returns:
+        bool: True 表示應略過
+    """
+    if not existing_paper:
+        return False
+
+    if existing_paper.get('status') == 'completed':
+        return True
+
+    retry_count = existing_paper.get('retry_count') or 0
+    if retry_count >= max_retry:
+        logger.warning(f'Skipping paper {paper_id}: exceeded max retries ({retry_count}/{max_retry})')
+        return True
+
+    logger.info(f'Retrying paper {paper_id} (previous failures: {retry_count})')
+    return False
+
+
+def record_paper_failure(conn, paper, error_message):
+    """
+    記錄論文處理失敗。
+
+    論文首次失敗時尚未存在於資料庫，因此需要能同時處理「建立」與「更新」兩種情況：
+    首次失敗建立一筆 retry_count=1 的記錄，之後每次失敗遞增 retry_count。
+    這是讓 get_failed_papers() / 重試上限真正生效的關鍵。
+
+    Args:
+        conn: 資料庫連接
+        paper: 論文 dict（至少需含 id）
+        error_message: 錯誤訊息
+    """
+    cursor = conn.cursor()
+    now = datetime.now().isoformat()
+    cursor.execute('''
+    INSERT INTO papers
+    (id, title, summary, link, pdf_link, local_pdf, zulip_topic,
+     status, error_message, retry_count, created_at, updated_at)
+    VALUES (?, ?, '', ?, ?, ?, '', 'failed', ?, 1, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+        status = 'failed',
+        error_message = excluded.error_message,
+        retry_count = papers.retry_count + 1,
+        updated_at = excluded.updated_at
+    ''', (
+        paper['id'],
+        paper.get('title', ''),
+        paper.get('link', ''),
+        paper.get('pdf_link', ''),
+        paper.get('local_pdf', ''),
+        str(error_message),
+        now,
+        now,
+    ))
+    conn.commit()
+
 
 def get_failed_papers(conn, max_retry=3):
     """

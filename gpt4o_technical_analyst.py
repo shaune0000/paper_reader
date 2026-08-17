@@ -1,37 +1,35 @@
 import os
-import base64
-from openai import OpenAI
-from langchain.chat_models import ChatOpenAI
-from langchain.document_loaders import PyPDFLoader
-from langchain.text_splitter import CharacterTextSplitter
-from langchain.embeddings.openai import OpenAIEmbeddings
-from langchain.vectorstores import FAISS
-from langchain.chains.question_answering import load_qa_chain
-from langchain.chains.summarize import load_summarize_chain
-from langchain.llms import OpenAI
-from langchain.prompts import PromptTemplate
+import sys
+
+import tiktoken
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_community.vectorstores import FAISS
+from langchain_core.output_parsers import StrOutputParser
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_text_splitters import CharacterTextSplitter, TokenTextSplitter
+from langchain.output_parsers import StructuredOutputParser, ResponseSchema
 from langchain.prompts.chat import (
     ChatPromptTemplate,
     SystemMessagePromptTemplate,
     HumanMessagePromptTemplate,
 )
-from langchain.schema.messages import HumanMessage
-from langchain_core.output_parsers import JsonOutputParser
-from langchain_core.pydantic_v1 import BaseModel, Field
-from langchain.output_parsers import StructuredOutputParser, ResponseSchema
-from langchain.schema import Document
 
-from pathlib import Path
-import logging
-import warnings
-import re
-import json
-import sys
 from dotenv import load_dotenv
 load_dotenv()
 
+from logging_config import get_logger
 
-logger = logging.getLogger("Huggingface daily papers")
+logger = get_logger()
+
+MODEL_NAME = "gpt-4o-mini"
+
+# gpt-4o-mini 的 context window 為 128k；預留輸出與 prompt 本身的空間後，
+# 超過此門檻的論文改走 map-reduce 而非一次塞進單一請求。
+MAX_CONTEXT_TOKENS = 100_000
+
+# map 階段每個區塊的大小。刻意遠大於 embedding 用的 chunk（1000 字元），
+# 否則一篇長論文會被切成上百段，導致 API 呼叫次數與成本失控。
+MAP_CHUNK_TOKENS = 24_000
 
 
 # 驗證必要的環境變數
@@ -51,25 +49,40 @@ OPENAI_ORG_ID = os.environ['OPENAI_ORG_ID']
 logger.info('Environment variables loaded successfully')
 
 try:
-    client = OpenAI(organization=OPENAI_ORG_ID)
     llm = ChatOpenAI(
         temperature=0,
-        openai_api_key=OPENAI_API_KEY,
-        model_name="gpt-4o-mini",
+        api_key=OPENAI_API_KEY,
+        organization=OPENAI_ORG_ID,
+        model=MODEL_NAME,
     )
     logger.info('OpenAI client initialized successfully')
 except Exception as e:
     logger.error(f'Failed to initialize OpenAI client: {type(e).__name__} - {e}')
     sys.exit(1)
 
-class Transcription(BaseModel):
-    title_hook: str = Field(description="shorten title in 40 characters.")
-    reply_content: str = Field(description="main content.")
 
 if not os.path.exists('./embedding_db'):
     os.mkdir('./embedding_db')
 
+
+def _get_embeddings():
+    return OpenAIEmbeddings(api_key=OPENAI_API_KEY, organization=OPENAI_ORG_ID)
+
+
+def count_tokens(text):
+    """估算文字的 token 數。"""
+    return len(tiktoken.get_encoding("o200k_base").encode(text))
+
+
 def load_paper(pdf_path):
+    """
+    載入 PDF。
+
+    Returns:
+        tuple: (texts, pages)
+            texts — 細切的 chunk，供建立向量索引使用
+            pages — 未切分的頁面，供摘要使用
+    """
     loader = PyPDFLoader(pdf_path)
     pages = loader.load_and_split()
     text_splitter = CharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
@@ -77,21 +90,16 @@ def load_paper(pdf_path):
     return texts, pages
 
 def create_embeddings_and_db(texts):
-    embeddings = OpenAIEmbeddings()
-    db = FAISS.from_documents(texts, embeddings)
+    db = FAISS.from_documents(texts, _get_embeddings())
     return db
 
 def save_db(db, path):
     db.save_local(path)
 
 def load_db(path):
-    embeddings = OpenAIEmbeddings()
-    return FAISS.load_local(path, embeddings, allow_dangerous_deserialization=True)
+    return FAISS.load_local(path, _get_embeddings(), allow_dangerous_deserialization=True)
 
-def encode_image(image_path):
-  with open(image_path, "rb") as image_file:
-    return base64.b64encode(image_file.read()).decode('utf-8')
-  
+
 def answer_question(db, question, paper_title):
     # 創建系統消息模板
     system_template = """你是一個專門回答有關科學論文問題的AI助手。你的任務是根據標題為《{title}》的論文提供準確且相關的信息。
@@ -106,17 +114,52 @@ def answer_question(db, question, paper_title):
     # 組合聊天提示模板
     chat_prompt = ChatPromptTemplate.from_messages([system_message_prompt, human_message_prompt])
 
-    # 載入 QA 鏈
-    chain = load_qa_chain(llm, chain_type="stuff", prompt=chat_prompt)
-
     # 執行相似性搜索
     docs = db.similarity_search(question)
+    context = "\n\n".join(doc.page_content for doc in docs)
 
-    # 運行鏈並返回答案
-    return chain.run(input_documents=docs, question=question, title=paper_title)
+    chain = chat_prompt | llm | StrOutputParser()
+    return chain.invoke({"context": context, "question": question, "title": paper_title})
 
 
-def sumarize_paper(texts, docs, paper_title):
+MAP_TEMPLATE = """你正在協助摘要一篇很長的科學論文，以下是論文的其中一段。
+請以台灣用語條列出這一段的關鍵資訊（研究目的、方法、實驗設定、結果、限制），不要加入段落中沒有的內容。
+
+段落內容：
+{chunk}"""
+
+
+def _condense_long_paper(docs):
+    """
+    把過長的論文先壓縮成重點，避免單次請求超出 context window。
+
+    以 token 為單位切成大區塊後逐塊摘要（map），再把結果串接交給後續的結構化摘要（reduce）。
+    """
+    full_text = "\n\n".join(doc.page_content for doc in docs)
+    splitter = TokenTextSplitter(
+        encoding_name="o200k_base",
+        chunk_size=MAP_CHUNK_TOKENS,
+        chunk_overlap=200,
+    )
+    chunks = splitter.split_text(full_text)
+    logger.info(f'Paper too long, condensing {len(chunks)} chunks before summarization')
+
+    map_chain = ChatPromptTemplate.from_template(MAP_TEMPLATE) | llm | StrOutputParser()
+    partial_summaries = map_chain.batch([{"chunk": chunk} for chunk in chunks])
+    return "\n\n".join(partial_summaries)
+
+
+def sumarize_paper(docs, paper_title):
+    """
+    產生結構化的繁體中文摘要。
+
+    Args:
+        docs: load_paper() 回傳的 pages
+        paper_title: 論文標題
+
+    Returns:
+        dict: 含 標題/短標題/主題/摘要/分析/結論
+    """
     response_schemas = [
         ResponseSchema(name="標題", description="文本標題"),
         ResponseSchema(name="短標題", description="40個字元內的短標題"),
@@ -133,19 +176,19 @@ def sumarize_paper(texts, docs, paper_title):
         你的任務是閱讀提供的文本，並以台灣用語生成一個結構化的摘要和分析。
         你能夠提供正確且豐富的訊息，也能夠分析、列表及總結這篇論文的內容。
         所有的資訊都是基於這篇論文"{title}"的內容而闡述。
-        
+
         % 回應的語氣:
 
         - 你的回答應該以積極的語氣給出並固執己見
         - 你的語氣應該嚴肅，帶有一絲機智和諷刺
         - 你的回答淺顯易懂，必要時會舉出列子
-        
+
         % 回應的規格:
-        
+
         - 回應簡潔、清晰且信息豐富
         - 特別注意與標題 "{title}" 相關的內容
         - 不要用表情符號回應
-        
+
         % 回應的內容:
 
         - 列出論文的目的
@@ -157,76 +200,49 @@ def sumarize_paper(texts, docs, paper_title):
 
         % 回應格式:
             {format_instructions}
-        
-    """      
 
-    # system_message_prompt = SystemMessagePromptTemplate.from_template(system_template)
-    system_message_prompt = SystemMessagePromptTemplate.from_template(system_template, 
-                                                                      input_variables=["title", "format_instructions"])
+    """
+
+    system_message_prompt = SystemMessagePromptTemplate.from_template(
+        system_template, input_variables=["title", "format_instructions"])
 
     human_template = "請分析並總結以下文本:\n\n{text}"
     human_message_prompt = HumanMessagePromptTemplate.from_template(human_template)
 
     chat_prompt = ChatPromptTemplate.from_messages([system_message_prompt, human_message_prompt])
 
-    # get a completed chat
-    chain = load_summarize_chain(
-        llm,
-        chain_type="stuff",
-        prompt=chat_prompt,
-        document_variable_name="text"
-    )
+    paper_text = "\n\n".join(doc.page_content for doc in docs)
+    if count_tokens(paper_text) > MAX_CONTEXT_TOKENS:
+        paper_text = _condense_long_paper(docs)
 
-    summary = chain.run({"input_documents": docs, "title": paper_title, "format_instructions": format_instructions})
+    chain = chat_prompt | llm | StrOutputParser()
+    summary = chain.invoke({
+        "text": paper_text,
+        "title": paper_title,
+        "format_instructions": format_instructions,
+    })
     return output_parser.parse(summary)
 
 def get_paper_embedding_db(paper_id):
-    # 確定數據庫文件路徑
-    db_path = f"./embedding_db/{paper_id}.db"    
+    """
+    取得論文的向量資料庫，不存在時從 PDF 建立。
 
-    # 檢查是否已經存在向量數據庫
-    db = None
-    texts = None
+    Returns:
+        tuple: (db, texts)；找不到 PDF 時回傳 (None, None)
+    """
+    db_path = f"./embedding_db/{paper_id}.db"
+
     if os.path.exists(db_path):
-        print("Loading existing vector database...")
-        db = load_db(db_path)
-    else:
-        print("Creating new vector database...")
-        pdf_path = f'./paper_pdf/{paper_id}.pdf'
-        if os.path.exists(pdf_path):
-            texts, _ = load_paper(pdf_path)
-            db = create_embeddings_and_db(texts)
-            save_db(db, db_path)                    
-        else:
-            return None
-        
-    return db, texts
-   
-def generate_image(prompt, size="1792x1024", style = "vivid"):
-    logger.info(f'[gpt] generate image with prompts: {prompt}')
-    try:
-        response = client.images.generate(
-            model="dall-e-3",
-            prompt=prompt,
-            response_format="url",
-            n=1,
-            quality="hd",
-            size=size, #['256x256', '512x512', '1024x1024', '1024x1792', '1792x1024'] 
-            style=style, #['vivid', 'natural']
-        )    
-        return response.data[0].url
-    except Exception as e:
-        logger.error(f'[gpt] failed to generate image: {e}')
-        return None    
+        logger.info(f"Loading existing vector database for {paper_id}")
+        return load_db(db_path), None
 
-def remove_markdown_code_blocks(markdown_text):
-    # This regex matches code blocks in Markdown (``` followed by code and then ending with ```)
-    code_block_regex = re.compile(r'```[a-zA-Z0-9]*\n(.*?)```', re.DOTALL)
-    
-    # Find all matches
-    matches = code_block_regex.findall(markdown_text)
-    
-    # Join all code blocks into a single string, separated by newlines
-    code_only = '\n'.join(matches)
-    
-    return code_only
+    pdf_path = f'./paper_pdf/{paper_id}.pdf'
+    if not os.path.exists(pdf_path):
+        logger.warning(f"Cannot build vector database, PDF not found: {pdf_path}")
+        return None, None
+
+    logger.info(f"Creating new vector database for {paper_id}")
+    texts, _ = load_paper(pdf_path)
+    db = create_embeddings_and_db(texts)
+    save_db(db, db_path)
+    return db, texts
