@@ -10,6 +10,7 @@ from database import (create_connection, create_table, insert_paper, get_paper,
                       record_paper_failure, record_usages_safely, should_skip_paper)
 from formatting import json_to_md
 from zulip_handler import post_to_zulip, handle_zulip_messages, normalize_topic
+from health import mark_cycle_done
 
 # 論文處理失敗後的最大重試次數，超過即不再嘗試
 MAX_RETRY = 3
@@ -150,6 +151,7 @@ if __name__ == "__main__":
     while True:
         try:
             update_paper(args.zulip)
+            mark_cycle_done()
             logger.info('Update cycle completed successfully')
         except KeyboardInterrupt:
             logger.info("Received keyboard interrupt, shutting down gracefully...")

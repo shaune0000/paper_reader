@@ -115,6 +115,13 @@ FAISS embeddings (for Q&A)
 - Matches Zulip topic to paper, retrieves embedding DB, answers via RAG
 - `answer_with_cost()`: answers, records embedding/qa usage (via `_record_usages()`, which also guards opening the DB connection), and appends the cost footer (本篇摘要 / 本次問答). Embeddings are still built lazily on the first question, and that cost counts toward 本篇摘要 — so the embedding usage is recorded before the summary total is read
 - Posts quoted replies with @mentions
+- `handle_private_message()`: the DM path (admin health check); `on_message` routes `type == 'private'` here before the stream logic
+
+**health.py**: admin health check over Zulip DM
+- `is_authorized_dm()`: only ONE-TO-ONE DMs (`display_recipient` has exactly 2 people) from an email in `ADMIN_EMAILS`. Group DMs are refused even from an admin, because the report would leak to the other members. Non-admins get no reply at all — only an info log with the email the bot saw (Zulip may show bots fake emails when email visibility is restricted)
+- `build_status_report()`: HF page reachability, OpenAI key validity via the free models-list endpoint (never a paid call), disk free for the filesystem holding `paper_pdf/` (NOT `.` — in Docker `.` is `/app` in the container layer), uptime / last successful cycle / paper counts, configured models. Every check has a 10s timeout and is isolated: one failing check marks only that line ❌
+- Uptime and last-cycle time live in process memory (`STARTED_AT`, `mark_cycle_done()` called by `read_daily_papers.py` after each successful cycle). Only `read_daily_papers.py` starts the Zulip listener, so the DM health check does not exist in `read_paper.py` runs
+- Must NOT import `gpt4o_technical_analyst` (its import-time env checks and client setup)
 
 **pricing.py**: OpenAI price table (USD / 1M tokens) and the `Usage` dataclass. Prices are hard-coded and MUST be updated by hand when OpenAI changes them; unknown models yield `cost_usd = None`, never 0
 
@@ -127,6 +134,7 @@ FAISS embeddings (for Q&A)
 - `OPENAI_ORG_ID`: OpenAI organization ID
 - `MIN_SLEEP_SECONDS` / `MAX_SLEEP_SECONDS`: polling interval bounds
 - `ZULIP_INSECURE_SSL`: set to `true` only for self-signed certs in dev
+- `ADMIN_EMAILS`: comma-separated admins allowed to get the health report via one-to-one DM; empty disables it
 
 **Zulip credentials**: `.zuliprc` (see `.zuliprc.example`). This file is gitignored and MUST NOT be committed.
 

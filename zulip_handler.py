@@ -2,6 +2,7 @@ import threading
 from database import (create_connection, get_paper_by_zulip_topic,
                       get_paper_summary_usage, record_usages_safely)
 from formatting import format_cost_footer
+from health import build_status_report, is_authorized_dm, parse_admin_emails
 from gpt4o_technical_analyst import get_paper_embedding_db, answer_question
 from logging_config import get_logger
 import zulip
@@ -93,6 +94,34 @@ def answer_with_cost(paper_id, paper_title, question):
         return answer
 
 
+def handle_private_message(msg, bot_email, admins):
+    """
+    處理私訊：admin 的一對一私訊回覆狀態報告，其餘一律不回覆。
+
+    非 admin 只記 info log（含 bot 看到的 email）：Zulip 限制 email 可見度時，bot 看到的是
+    假 email，管理者可依 log 修正 ADMIN_EMAILS。任何錯誤都不往外拋，避免監聽執行緒崩潰。
+
+    Returns:
+        bool: 是否已回覆
+    """
+    sender_email = msg.get('sender_email')
+    if not is_authorized_dm(msg, bot_email, admins):
+        logger.info(f'Ignoring private message from {sender_email!r} (not an admin one-to-one DM)')
+        return False
+    if zulip_client is None:
+        logger.warning('Zulip client not available, cannot reply to admin DM')
+        return False
+
+    try:
+        report = build_status_report()
+        zulip_client.send_message({'type': 'private', 'to': [sender_email], 'content': report})
+        logger.info(f'Sent status report to admin {sender_email!r}')
+        return True
+    except Exception as e:
+        logger.error(f'Failed to send status report to {sender_email!r}: {type(e).__name__} - {e}')
+        return False
+
+
 def post_to_zulip(topic, content):
     """
     發送訊息到 Zulip stream
@@ -140,6 +169,9 @@ def handle_zulip_messages():
         logger.error(f'Failed to get bot email: {e}')
         return
 
+    admins = parse_admin_emails(os.getenv('ADMIN_EMAILS'))
+    logger.info(f'Admin health check via DM: {len(admins)} admin(s) configured')
+
     def on_message(msg):
         nonlocal last_message_time
 
@@ -150,6 +182,10 @@ def handle_zulip_messages():
 
         # 更新最后处理的消息时间
         last_message_time = message_time
+
+        if msg['type'] == 'private':
+            handle_private_message(msg, bot_email, admins)
+            return
 
         if msg['type'] == 'stream':
             content = msg['content']
