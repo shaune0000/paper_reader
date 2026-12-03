@@ -2,6 +2,7 @@ import os
 import sys
 
 import tiktoken
+from langchain_community.callbacks import get_openai_callback
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_community.vectorstores import FAISS
 from langchain_core.output_parsers import StrOutputParser
@@ -18,10 +19,11 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from logging_config import get_logger
+from pricing import Usage, LLM_MODEL, EMBEDDING_MODEL
 
 logger = get_logger()
 
-MODEL_NAME = "gpt-4o-mini"
+MODEL_NAME = LLM_MODEL
 
 # gpt-4o-mini 的 context window 為 128k；預留輸出與 prompt 本身的空間後，
 # 超過此門檻的論文改走 map-reduce 而非一次塞進單一請求。
@@ -74,6 +76,17 @@ def count_tokens(text):
     return len(tiktoken.get_encoding("o200k_base").encode(text))
 
 
+def _embedding_encoding():
+    """text-embedding-ada-002 使用的 tokenizer。獨立成函式，方便測試替換（避免下載編碼檔）。"""
+    return tiktoken.get_encoding("cl100k_base")
+
+
+def count_embedding_tokens(texts):
+    """計算送去 embedding 的 token 數。OpenAIEmbeddings 不回報用量，只能自己算。"""
+    encoding = _embedding_encoding()
+    return sum(len(encoding.encode(text)) for text in texts)
+
+
 def load_paper(pdf_path):
     """
     載入 PDF。
@@ -100,7 +113,22 @@ def load_db(path):
     return FAISS.load_local(path, _get_embeddings(), allow_dangerous_deserialization=True)
 
 
-def answer_question(db, question, paper_title):
+def _report_llm_usage(cb, usage_sink):
+    """把 get_openai_callback 收集到的 LLM 用量交給呼叫端；沒有實際呼叫時不回報。"""
+    if usage_sink is None or cb.prompt_tokens + cb.completion_tokens == 0:
+        return
+    usage_sink.append(Usage(LLM_MODEL, cb.prompt_tokens, cb.prompt_tokens_cached,
+                            cb.completion_tokens))
+
+
+def answer_question(db, question, paper_title, usage_sink=None):
+    """
+    以 RAG 回答問題。
+
+    Args:
+        usage_sink: 可選的 list；會 append 問題 embedding 與 LLM 的 pricing.Usage
+            （LLM 呼叫後才出錯時也會 append，因為費用已經發生）
+    """
     # 創建系統消息模板
     system_template = """你是一個專門回答有關科學論文問題的AI助手。你的任務是根據標題為《{title}》的論文提供準確且相關的信息。
         如果在給定的上下文中找不到答案，請說‘在文獻中找不到相關的訊息來回答這個問題。以台灣用語, 請始終保持專業和學術的語氣。"""
@@ -116,10 +144,17 @@ def answer_question(db, question, paper_title):
 
     # 執行相似性搜索
     docs = db.similarity_search(question)
+    if usage_sink is not None:
+        # similarity_search 內部會把問題送去 embedding 一次
+        usage_sink.append(Usage(EMBEDDING_MODEL, count_embedding_tokens([question])))
     context = "\n\n".join(doc.page_content for doc in docs)
 
     chain = chat_prompt | llm | StrOutputParser()
-    return chain.invoke({"context": context, "question": question, "title": paper_title})
+    with get_openai_callback() as cb:
+        try:
+            return chain.invoke({"context": context, "question": question, "title": paper_title})
+        finally:
+            _report_llm_usage(cb, usage_sink)
 
 
 MAP_TEMPLATE = """你正在協助摘要一篇很長的科學論文，以下是論文的其中一段。
@@ -149,13 +184,15 @@ def _condense_long_paper(docs):
     return "\n\n".join(partial_summaries)
 
 
-def sumarize_paper(docs, paper_title):
+def sumarize_paper(docs, paper_title, usage_sink=None):
     """
     產生結構化的繁體中文摘要。
 
     Args:
         docs: load_paper() 回傳的 pages
         paper_title: 論文標題
+        usage_sink: 可選的 list；會 append 本次摘要（含 map 階段）的 LLM pricing.Usage。
+            解析失敗等例外發生時也會 append，因為 LLM 已經回應、費用已經發生
 
     Returns:
         dict: 含 標題/短標題/主題/摘要/分析/結論
@@ -211,21 +248,31 @@ def sumarize_paper(docs, paper_title):
 
     chat_prompt = ChatPromptTemplate.from_messages([system_message_prompt, human_message_prompt])
 
-    paper_text = "\n\n".join(doc.page_content for doc in docs)
-    if count_tokens(paper_text) > MAX_CONTEXT_TOKENS:
-        paper_text = _condense_long_paper(docs)
-
     chain = chat_prompt | llm | StrOutputParser()
-    summary = chain.invoke({
-        "text": paper_text,
-        "title": paper_title,
-        "format_instructions": format_instructions,
-    })
-    return output_parser.parse(summary)
 
-def get_paper_embedding_db(paper_id):
+    # callback 同時涵蓋 map 階段 batch() 的執行緒池呼叫與最終的結構化摘要
+    with get_openai_callback() as cb:
+        try:
+            paper_text = "\n\n".join(doc.page_content for doc in docs)
+            if count_tokens(paper_text) > MAX_CONTEXT_TOKENS:
+                paper_text = _condense_long_paper(docs)
+
+            summary = chain.invoke({
+                "text": paper_text,
+                "title": paper_title,
+                "format_instructions": format_instructions,
+            })
+            return output_parser.parse(summary)
+        finally:
+            _report_llm_usage(cb, usage_sink)
+
+def get_paper_embedding_db(paper_id, usage_sink=None):
     """
     取得論文的向量資料庫，不存在時從 PDF 建立。
+
+    Args:
+        usage_sink: 可選的 list；新建向量庫成功時 append embedding 的 pricing.Usage
+            （載入既有向量庫不花錢，不 append）
 
     Returns:
         tuple: (db, texts)；找不到 PDF 時回傳 (None, None)
@@ -244,5 +291,8 @@ def get_paper_embedding_db(paper_id):
     logger.info(f"Creating new vector database for {paper_id}")
     texts, _ = load_paper(pdf_path)
     db = create_embeddings_and_db(texts)
+    if usage_sink is not None:
+        usage_sink.append(Usage(EMBEDDING_MODEL,
+                                count_embedding_tokens([t.page_content for t in texts])))
     save_db(db, db_path)
     return db, texts
