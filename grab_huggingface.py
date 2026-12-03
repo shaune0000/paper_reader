@@ -146,7 +146,7 @@ def resolve_project_links(paper, paper_id):
         logger.warning(f"Failed to resolve project links for paper {paper_id}: {type(e).__name__} - {e}")
         return None, None
 
-    if not metadata:
+    if not isinstance(metadata, dict):
         logger.warning(f"No HF metadata for paper {paper_id}; project links omitted")
         return None, None
     return metadata.get('projectPage'), metadata.get('githubRepo')

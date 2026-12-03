@@ -145,3 +145,10 @@ def test_resolve_swallows_unexpected_errors(monkeypatch):
     monkeypatch.setattr(grab_huggingface, 'fetch_paper_metadata', boom)
 
     assert resolve_project_links({}, '1') == (None, None)
+
+
+def test_resolve_tolerates_non_dict_metadata(monkeypatch):
+    """API 若回傳非 dict 的 JSON（例如 list），也不可讓論文處理失敗。"""
+    monkeypatch.setattr(grab_huggingface, 'fetch_paper_metadata', lambda _: ['unexpected'])
+
+    assert resolve_project_links({}, '1') == (None, None)
