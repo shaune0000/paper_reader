@@ -98,7 +98,9 @@ def check_huggingface(http_get=requests.get):
 def _default_openai_client():
     return openai.OpenAI(api_key=os.environ.get('OPENAI_API_KEY'),
                          organization=os.environ.get('OPENAI_ORG_ID'),
-                         timeout=CHECK_TIMEOUT)
+                         timeout=CHECK_TIMEOUT,
+                         # SDK 預設重試 2 次，最壞情況會卡 30 秒以上，佔住 Zulip 監聽執行緒
+                         max_retries=0)
 
 
 def check_openai(client_factory=None):

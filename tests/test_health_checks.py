@@ -73,6 +73,8 @@ def test_openai_default_client_has_timeout(monkeypatch):
     monkeypatch.setattr(health.openai, 'OpenAI', FakeOpenAI)
     assert check_openai().status == 'ok'
     assert captured['timeout'] == 10
+    # SDK 預設重試 2 次，最壞情況會卡 30 秒以上，佔住 Zulip 監聽執行緒
+    assert captured['max_retries'] == 0
 
 
 def test_disk_reports_free_and_dir_sizes(tmp_path):

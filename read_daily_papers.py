@@ -61,6 +61,10 @@ def update_paper(zulip):
 
     Args:
         zulip: 是否發送到 Zulip
+
+    Returns:
+        bool: 本輪是否成功取得並處理了論文清單（個別論文失敗不影響）。
+            抓取或解析失敗時回傳 False，健康檢查的「上一輪更新」才不會掩蓋停擺。
     """
     with create_connection() as conn:
 
@@ -71,19 +75,19 @@ def update_paper(zulip):
         # 檢查是否成功獲取資料
         if raw_text is None or hash is None:
             logger.error("Failed to fetch data from Hugging Face, skipping this update cycle")
-            return
+            return False
 
         try:
             json_output, _ = parse_data_to_json(raw_text, hash)
         except Exception as e:
             logger.error(f"Failed to parse Hugging Face data: {type(e).__name__} - {e}")
             logger.exception("Full traceback:")
-            return
+            return False
 
         # 檢查解析結果
         if not json_output or 'papers' not in json_output:
             logger.error("No papers found in parsed data")
-            return
+            return False
 
         logger.info(f'update huggingface: {json_output["date"]} with papers: {len(json_output.get("papers", []))}')
 
@@ -131,6 +135,8 @@ def update_paper(zulip):
                 logger.exception("Full traceback:")
                 _record_failure(conn, paper, paper_id, f"{type(e).__name__} - {e}")
 
+        return True
+
 
 if __name__ == "__main__":
 
@@ -150,9 +156,9 @@ if __name__ == "__main__":
 
     while True:
         try:
-            update_paper(args.zulip)
-            mark_cycle_done()
-            logger.info('Update cycle completed successfully')
+            if update_paper(args.zulip):
+                mark_cycle_done()
+                logger.info('Update cycle completed successfully')
         except KeyboardInterrupt:
             logger.info("Received keyboard interrupt, shutting down gracefully...")
             break
