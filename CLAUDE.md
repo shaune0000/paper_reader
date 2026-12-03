@@ -31,6 +31,28 @@ python read_daily_papers.py --no-zulip
 python read_paper.py --json_file <path> --no-zulip
 ```
 
+### Running with Docker (production)
+
+The service runs as a container instead of a `screen` session. Docker only runs the code: all data and
+secrets stay in the project directory on the host and are mapped into `/app` by `docker-compose.yml`
+(`papers.db`, `paper_pdf/`, `embedding_db/`, `md/`, `log/`, `huggingface_dailypaper/`, `.zuliprc` read-only, `.env` via `env_file`).
+The image contains code only (see `.dockerignore`) and has the tiktoken encodings baked in, so it needs no download at runtime.
+
+**Prerequisite**: `papers.db` and `.zuliprc` MUST already exist on the host. If a mapped single file is missing,
+Docker silently creates a *directory* with that name and the app fails at runtime.
+
+```bash
+docker compose up -d --build          # build and start (restart: unless-stopped replaces screen)
+docker compose logs -f                # follow stdout; app logs are also in ./log/
+docker compose down                   # stop
+git pull && docker compose up -d --build   # deploy new code
+# one-off JSON run: the JSON file must live in a mapped directory, e.g. ./huggingface_dailypaper/
+docker compose run --rm paper-reader python read_paper.py --json_file huggingface_dailypaper/<file>.json
+```
+
+**Migrating from screen**: stop the old process in its screen session first, then `docker compose up -d --build`.
+Never run both at once — two instances would write the same SQLite DB and post every paper twice.
+
 ## Architecture
 
 ### Core Workflow
