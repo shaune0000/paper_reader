@@ -96,3 +96,17 @@ def test_footer_failure_still_returns_answer(conn, monkeypatch):
     monkeypatch.setattr(zulip_handler, 'get_paper_summary_usage', broken)
 
     assert answer_with_cost('p1', 't', 'q') == 'ANSWER'
+
+
+def test_db_connect_failure_still_returns_answer(monkeypatch):
+    """連不上資料庫（權限、磁碟等）只能少記紀錄，不可讓已付費的答案送不出去。"""
+    @contextmanager
+    def broken_connection():
+        raise sqlite3.OperationalError('unable to open database file')
+        yield
+
+    monkeypatch.setattr(zulip_handler, 'create_connection', broken_connection)
+    monkeypatch.setattr(zulip_handler, 'get_paper_embedding_db', _fake_db_builder(True))
+    monkeypatch.setattr(zulip_handler, 'answer_question', _fake_answer)
+
+    assert answer_with_cost('p1', 't', 'q') == 'ANSWER'

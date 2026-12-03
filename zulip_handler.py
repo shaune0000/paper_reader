@@ -49,6 +49,17 @@ except Exception as e:
     logger.error(f'Failed to initialize Zulip client: {type(e).__name__} - {e}')
     logger.error('Hint: If using self-signed SSL certificate, set ZULIP_INSECURE_SSL=true in .env')
 
+def _record_usages(paper_id, operation, usages):
+    """連線與寫入都包在保護內：連不上資料庫只會少記紀錄，不會讓已付費的答案送不出去。"""
+    if not usages:
+        return
+    try:
+        with create_connection() as conn:
+            record_usages_safely(conn, paper_id, operation, usages)
+    except Exception as e:
+        logger.error(f'Failed to open DB to record {operation} usage for {paper_id}: {type(e).__name__} - {e}')
+
+
 def answer_with_cost(paper_id, paper_title, question):
     """
     以 RAG 回答問題，記錄 embedding / 問答用量，並在答案後附上費用行。
@@ -62,8 +73,7 @@ def answer_with_cost(paper_id, paper_title, question):
     """
     embedding_usage = []
     db, _ = get_paper_embedding_db(paper_id, usage_sink=embedding_usage)
-    with create_connection() as conn:
-        record_usages_safely(conn, paper_id, 'embedding', embedding_usage)
+    _record_usages(paper_id, 'embedding', embedding_usage)
     if not db:
         return None
 
@@ -71,8 +81,7 @@ def answer_with_cost(paper_id, paper_title, question):
     try:
         answer = answer_question(db, question, paper_title, usage_sink=qa_usage)
     finally:
-        with create_connection() as conn:
-            record_usages_safely(conn, paper_id, 'qa', qa_usage)
+        _record_usages(paper_id, 'qa', qa_usage)
 
     try:
         with create_connection() as conn:

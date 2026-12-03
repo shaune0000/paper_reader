@@ -67,7 +67,7 @@ FAISS embeddings (for Q&A)
 - `get_paper_embedding_db()`: Creates/loads FAISS vector stores in `./embedding_db/`; always returns a tuple
 - `answer_question()`: RAG-based Q&A using similarity search
 - All chains use LCEL (`prompt | llm | StrOutputParser()`), not the deprecated `load_*_chain` + `chain.run()`
-- `sumarize_paper()` / `answer_question()` / `get_paper_embedding_db()` take an optional `usage_sink` list and append `pricing.Usage` records to it. LLM tokens come from `get_openai_callback()` (exact, covers the map phase's `batch()` threads); embedding tokens are counted with tiktoken `cl100k_base` because `OpenAIEmbeddings` reports no usage. Usage is appended in `finally`, so it is reported even when parsing fails — the money is already spent
+- `sumarize_paper()` / `answer_question()` / `get_paper_embedding_db()` take an optional `usage_sink` list and append `pricing.Usage` records to it. LLM tokens come from `get_openai_callback()` (exact, covers the map phase's `batch()` threads); embedding tokens are counted with tiktoken `cl100k_base` because `OpenAIEmbeddings` reports no usage. In `sumarize_paper()` and `answer_question()` the LLM usage is appended in `finally`, so it is reported even when parsing fails — the money is already spent. `get_paper_embedding_db()` appends only after the embeddings are built; a build that fails partway records nothing
 
 **database.py**:
 - Context manager pattern for SQLite connections
@@ -84,7 +84,7 @@ FAISS embeddings (for Q&A)
 - Extracts questions from quote blocks; only the extracted question goes to the RAG chain, never the raw message
 - `normalize_topic()`: topics MUST pass through this before being sent AND before being stored, otherwise Zulip's 60-char truncation breaks the topic → paper lookup
 - Matches Zulip topic to paper, retrieves embedding DB, answers via RAG
-- `answer_with_cost()`: answers, records embedding/qa usage, and appends the cost footer (本篇摘要 / 本次問答). Embeddings are still built lazily on the first question, and that cost counts toward 本篇摘要 — so the embedding usage is recorded before the summary total is read
+- `answer_with_cost()`: answers, records embedding/qa usage (via `_record_usages()`, which also guards opening the DB connection), and appends the cost footer (本篇摘要 / 本次問答). Embeddings are still built lazily on the first question, and that cost counts toward 本篇摘要 — so the embedding usage is recorded before the summary total is read
 - Posts quoted replies with @mentions
 
 **pricing.py**: OpenAI price table (USD / 1M tokens) and the `Usage` dataclass. Prices are hard-coded and MUST be updated by hand when OpenAI changes them; unknown models yield `cost_usd = None`, never 0
