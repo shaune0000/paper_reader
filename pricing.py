@@ -6,12 +6,14 @@ from logging_config import get_logger
 
 logger = get_logger()
 
-LLM_MODEL = 'gpt-4o-mini'
+LLM_MODEL = 'gpt-6-luna'
 EMBEDDING_MODEL = 'text-embedding-ada-002'
 
 # USD / 1M tokens。牌價日期：2026-12-03，來源 https://openai.com/api/pricing/
 # OpenAI 調價時需人工更新；不在表中的模型會被記為「費用未知」而非 0。
 PRICES = {
+    'gpt-6-luna': {'input': 0.10, 'cached_input': 0.01, 'output': 0.50},
+    # 2027-01-14 下架；保留單價以便 usage_log 中的舊紀錄仍能計價
     'gpt-4o-mini': {'input': 0.15, 'cached_input': 0.075, 'output': 0.60},
     'text-embedding-ada-002': {'input': 0.10},
 }

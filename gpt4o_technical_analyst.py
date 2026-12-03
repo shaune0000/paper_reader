@@ -51,11 +51,13 @@ OPENAI_ORG_ID = os.environ['OPENAI_ORG_ID']
 logger.info('Environment variables loaded successfully')
 
 try:
+    # gpt-6-luna 是推理模型：不送 temperature（推理模型可能拒絕），推理強度設為 low，
+    # 摘要與問答不需要深度推理，也藉此控制推理 token 的費用（推理 token 以輸出單價計費）
     llm = ChatOpenAI(
-        temperature=0,
         api_key=OPENAI_API_KEY,
         organization=OPENAI_ORG_ID,
         model=MODEL_NAME,
+        reasoning_effort='low',
     )
     logger.info('OpenAI client initialized successfully')
 except Exception as e:

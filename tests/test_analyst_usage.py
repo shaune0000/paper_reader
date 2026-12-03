@@ -8,14 +8,14 @@ from langchain_core.messages import AIMessage
 import gpt4o_technical_analyst as analyst
 from gpt4o_technical_analyst import (answer_question, get_paper_embedding_db,
                                      sumarize_paper)
-from pricing import Usage
+from pricing import LLM_MODEL, Usage
 
 VALID_SUMMARY = '```json\n' + json.dumps({
     "標題": "t", "短標題": "s", "主題": "m", "摘要": ["a"], "分析": "x", "結論": "y",
 }, ensure_ascii=False) + '\n```'
 
 # 每次假 LLM 呼叫的用量：input 10（其中 cached 4）、output 5
-ONE_CALL = Usage('gpt-4o-mini', 10, 4, 5)
+ONE_CALL = Usage(LLM_MODEL, 10, 4, 5)
 
 
 def _message(content):
@@ -23,7 +23,7 @@ def _message(content):
         content=content,
         usage_metadata={'input_tokens': 10, 'output_tokens': 5, 'total_tokens': 15,
                         'input_token_details': {'cache_read': 4}},
-        response_metadata={'model_name': 'gpt-4o-mini'},
+        response_metadata={'model_name': LLM_MODEL},
     )
 
 
@@ -70,7 +70,7 @@ def test_summary_usage_includes_map_phase_batch(monkeypatch):
 
     sumarize_paper([Document(page_content='long')], 't', usage_sink=sink)
 
-    assert sink == [Usage('gpt-4o-mini', 40, 16, 20)]
+    assert sink == [Usage(LLM_MODEL, 40, 16, 20)]
 
 
 def test_summary_usage_reported_when_parse_fails(monkeypatch):

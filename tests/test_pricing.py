@@ -24,3 +24,13 @@ def test_usage_totals_exclude_double_counting_cached():
 
     assert u.total_tokens == 120
     assert u.cost_usd == pytest.approx((60 * 0.15 + 40 * 0.075 + 20 * 0.60) / 1e6)
+
+
+def test_gpt_6_luna_cost():
+    assert compute_cost('gpt-6-luna', 1_000_000, 400_000, 1_000_000) == pytest.approx(
+        0.6 * 0.10 + 0.4 * 0.01 + 0.50)
+
+
+def test_legacy_gpt_4o_mini_still_priced():
+    """usage_log 裡的舊紀錄仍要能計價。"""
+    assert compute_cost('gpt-4o-mini', 1_000_000) == pytest.approx(0.15)
