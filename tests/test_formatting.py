@@ -51,3 +51,32 @@ def test_every_line_is_quoted(summary):
     md = json_to_md(summary, 'p')
 
     assert all(line.startswith('>') for line in md.split('\n') if line.strip())
+
+
+def test_includes_project_and_github_links_in_order(summary):
+    md = json_to_md(summary, 'P', link='H', project_page='https://a.github.io/x/',
+                    github_repo='https://github.com/a/x')
+
+    assert ('> [huggingface](H), [pdf](P), [project page](https://a.github.io/x/), '
+            '[github](https://github.com/a/x)\n') in md
+
+
+def test_only_github_link(summary):
+    md = json_to_md(summary, 'P', github_repo='https://github.com/a/x')
+
+    assert '> [pdf](P), [github](https://github.com/a/x)\n' in md
+    assert 'project page' not in md
+
+
+def test_only_project_page(summary):
+    md = json_to_md(summary, 'P', project_page='https://a.github.io/x/')
+
+    assert '> [pdf](P), [project page](https://a.github.io/x/)\n' in md
+    assert '[github]' not in md
+
+
+def test_empty_strings_are_omitted(summary):
+    """HF API 可能回傳空字串而非 null，不該產生空連結或多餘的逗號。"""
+    md = json_to_md(summary, 'P', link='H', project_page='', github_repo='')
+
+    assert '> [huggingface](H), [pdf](P)\n' in md
