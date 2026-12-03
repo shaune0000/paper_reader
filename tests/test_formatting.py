@@ -1,6 +1,7 @@
 import pytest
 
-from formatting import json_to_md
+from formatting import format_cost_footer, json_to_md
+from pricing import Usage
 
 
 @pytest.fixture
@@ -80,3 +81,49 @@ def test_empty_strings_are_omitted(summary):
     md = json_to_md(summary, 'P', link='H', project_page='', github_repo='')
 
     assert '> [huggingface](H), [pdf](P)\n' in md
+
+
+def test_cost_footer_full():
+    s = {'llm': {'tokens': 2400, 'cost_usd': 0.0018},
+         'embedding': {'tokens': 30000, 'cost_usd': 0.0003}}
+
+    f = format_cost_footer(s, [Usage('gpt-4o-mini', 2000, 0, 104)])
+
+    assert f.startswith('---\n')
+    assert '💰 本篇摘要：32,400 tokens · $0.0021（LLM $0.0018 + embedding $0.0003）' in f
+    # (2000*0.15 + 104*0.6) / 1e6 = 0.00036 → $0.0004
+    assert '本次問答：2,104 tokens · $0.0004' in f
+
+
+def test_cost_footer_qa_sums_llm_and_query_embedding():
+    f = format_cost_footer(None, [Usage('gpt-4o-mini', 2000, 0, 100),
+                                  Usage('text-embedding-ada-002', 4)])
+    assert '本次問答：2,104 tokens' in f
+
+
+def test_cost_footer_no_summary_record():
+    assert '💰 本篇摘要：無紀錄' in format_cost_footer(None, [Usage('gpt-4o-mini', 1, 0, 1)])
+
+
+def test_cost_footer_only_llm():
+    s = {'llm': {'tokens': 2400, 'cost_usd': 0.0018}, 'embedding': None}
+    assert '2,400 tokens · $0.0018（LLM $0.0018）' in format_cost_footer(s, [])
+
+
+def test_cost_footer_only_embedding():
+    s = {'llm': None, 'embedding': {'tokens': 30000, 'cost_usd': 0.003}}
+    assert '30,000 tokens · $0.0030（embedding $0.0030）' in format_cost_footer(s, [])
+
+
+def test_cost_footer_unknown_cost():
+    s = {'llm': {'tokens': 10, 'cost_usd': None},
+         'embedding': {'tokens': 5, 'cost_usd': 0.0001}}
+    assert '15 tokens · 費用未知（LLM 費用未知 + embedding $0.0001）' in format_cost_footer(s, [])
+
+
+def test_cost_footer_qa_unknown_model():
+    assert '本次問答：2 tokens · 費用未知' in format_cost_footer(None, [Usage('gpt-9', 1, 0, 1)])
+
+
+def test_cost_footer_no_qa_usage():
+    assert '本次問答：0 tokens · $0.0000' in format_cost_footer(None, [])
