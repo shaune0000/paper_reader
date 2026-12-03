@@ -1,0 +1,30 @@
+# 以容器執行每日論文服務（取代 screen）。
+# 資料與機密留在主機的專案目錄，透過 volumes 對應到容器內的相同路徑。
+# 前置條件：主機上必須已有 papers.db 與 .zuliprc。這兩個單一檔案設了 create_host_path: false，
+# 不存在時 compose 會直接報錯，而不是默默在主機上建出同名「資料夾」。
+services:
+  paper-reader:
+    build: .
+    image: paper-reader
+    container_name: paper-reader
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TZ: Asia/Taipei
+    volumes:
+      - type: bind
+        source: ./papers.db
+        target: /app/papers.db
+        bind:
+          create_host_path: false
+      - ./paper_pdf:/app/paper_pdf
+      - ./embedding_db:/app/embedding_db
+      - ./md:/app/md
+      - ./log:/app/log
+      - ./huggingface_dailypaper:/app/huggingface_dailypaper
+      - type: bind
+        source: ./.zuliprc
+        target: /app/.zuliprc
+        read_only: true
+        bind:
+          create_host_path: false

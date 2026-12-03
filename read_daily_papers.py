@@ -1,73 +1,29 @@
-import os, logging, argparse
-from logging.handlers import TimedRotatingFileHandler
-from datetime import date, datetime, timedelta, timezone
-import sqlite3
-import time, json
-from pathlib import Path
+import os, argparse
+import time, json, random
 from dotenv import load_dotenv
 load_dotenv()
-import random, hashlib
 
-from grab_huggingface import fetch_huggingface_dailypapers, parse_data_to_json
+from logging_config import setup_logger
+from grab_huggingface import fetch_huggingface_dailypapers, parse_data_to_json, download_pdf
 from gpt4o_technical_analyst import sumarize_paper, load_paper
-from database import create_connection, create_table, insert_paper, get_paper
-from zulip_handler import post_to_zulip, handle_zulip_messages
+from database import (create_connection, create_table, insert_paper, get_paper,
+                      record_paper_failure, record_usages_safely, should_skip_paper)
+from formatting import json_to_md
+from zulip_handler import post_to_zulip, handle_zulip_messages, normalize_topic
+from health import mark_cycle_done
+
+# 論文處理失敗後的最大重試次數，超過即不再嘗試
+MAX_RETRY = 3
 
 #
 # logger init
 #
-dir_path = os.path.dirname(os.path.realpath(__file__))
-log_dir_path = f"{dir_path}/log"
-Path(log_dir_path).mkdir(parents=True, exist_ok=True)
-logname = log_dir_path+"/daily_papers.log"
-
-logger = logging.getLogger("Huggingface daily papers")
-logger.setLevel(logging.INFO)
-
-# 清除現有的 handlers（避免重複）
-if logger.handlers:
-    logger.handlers.clear()
-
-formatter = logging.Formatter('%(asctime)s|%(name)s|%(levelname)s|%(message)s')
-
-# 文件處理器 - 記錄到檔案
-file_handler = TimedRotatingFileHandler(logname, when='midnight', interval=1)
-file_handler.setLevel(logging.INFO)
-file_handler.suffix = "%Y%m%d"
-file_handler.setFormatter(formatter)
-logger.addHandler(file_handler)
-
-# Console 處理器 - 同時輸出到終端
-console_handler = logging.StreamHandler()
-console_handler.setLevel(logging.INFO)
-console_handler.setFormatter(formatter)
-logger.addHandler(console_handler)
+logger = setup_logger('daily_papers.log')
 
 
 '''
 Utility Functions
 '''
-
-def write_system_info(json_data, output_file='./read_paper.json'):
-    # 将JSON写入文件
-    with open(output_file, 'w', encoding='utf-8') as file:
-        file.write(json.dumps(json_data, indent=4))
-
-def read_system_info(input_file='./read_paper.json'):
-    data = {}
-    # JSON file
-    try:
-        with open (input_file, "r") as f:
-            data = json.loads(f.read())     
-    except:
-        pass
-
-    return data   
-
-def seconds_to_midnight():
-    now = datetime.now(timezone.utc)
-    next_midnight = (now + timedelta(days=1)).replace(hour=4, minute=0, second=0, microsecond=0)
-    return (next_midnight - now).total_seconds()
 
 def random_sleep():
     """
@@ -90,62 +46,14 @@ def random_sleep():
     logger.info(f"Sleeping for {sleep_time} seconds ({sleep_time//60} minutes) before next update.")
     time.sleep(sleep_time)
 
-def json_to_md(json_content, link, pdf_link):
-    str = f'> ### {json_content["標題"]}\n'
-    str += f'> [huggingface]({link}), [pdf]({pdf_link})\n\n'
-    str += f'>#### 主題: {json_content["主題"]}\n\n'
-    abstracts = '\n> - '.join(json_content["摘要"])
-    str += f'>#### 摘要: \n> - {abstracts}\n\n'
-    str += f'> {json_content["分析"]}\n\n'
-    str += f'> {json_content["結論"]}\n\n'
 
-    return str
+def _record_failure(conn, paper, paper_id, error_message):
+    logger.error(f"Failed to process paper {paper_id}: {error_message}")
+    try:
+        record_paper_failure(conn, paper, error_message)
+    except Exception as e:
+        logger.error(f"Additionally failed to record failure for {paper_id}: {type(e).__name__} - {e}")
 
-
-
-# def update_paper(system_json):
-#     json_output = {}
-#     raw_text, text_file = fetch_huggingface_dailypapers()
-#     huggingface_date = parse_date(raw_text)
-#     if 'latest_update' not in system_json or huggingface_date != system_json['latest_update']:
-#         json_output, json_file = parse_data_to_json(raw_text)
-#         system_json['latest_update'] = json_output["date"]
-#         write_system_info(system_json)
-#     elif 'latest_update' in system_json and huggingface_date == system_json['latest_update']:
-#         logger.info('paper are latest, no need to update')
-#         return system_json
-
-#     # with open('./huggingface_dailypaper/2024-07-30-huggingface_papers.json') as f:
-#     #     json_output = json.load(f)
-#     #     print(json_output['date'])
-
-#     # system_json['latest_update'] = json_output["date"]
-#     # write_system_info(system_json)        
-#     if 'papers' in json_output:
-#         for paper in json_output['papers']:
-#             # for QA
-#             # db, _ = get_paper_embedding_db(paper['id'])
-#             # if db:
-#             #     answer = answer_question(db, paper['title'])
-#             #     print(answer)
-
-#             texts, docs = load_paper(f"./paper_pdf/{paper['id']}.pdf")
-#             llm_res = sumarize_paper(texts, docs, paper['title'])
-#             res = json_to_md(llm_res, paper['link'], paper['pdf_link'])
-#             print(res)
-
-#             zulip_topic = f'{json_output["date"]} {llm_res["短標題"]}'
-#             post_to_zulip(zulip_topic, res)
-#             paper['zulip_topic'] = zulip_topic
-#             json_output['papers'] = paper
-        
-#         # 将更新JSON写回文件
-#         with open(json_output['output_file'], 'w', encoding='utf-8') as file:
-#             file.write(json.dumps(json_output, ensure_ascii=False, indent=2))   
-#     else:
-#         logger.error(f'fetching peper is empty')
-
-#     return system_json
 
 def update_paper(zulip):
     """
@@ -153,6 +61,10 @@ def update_paper(zulip):
 
     Args:
         zulip: 是否發送到 Zulip
+
+    Returns:
+        bool: 本輪是否成功取得並處理了論文清單（個別論文失敗不影響）。
+            抓取或解析失敗時回傳 False，健康檢查的「上一輪更新」才不會掩蓋停擺。
     """
     with create_connection() as conn:
 
@@ -163,60 +75,74 @@ def update_paper(zulip):
         # 檢查是否成功獲取資料
         if raw_text is None or hash is None:
             logger.error("Failed to fetch data from Hugging Face, skipping this update cycle")
-            return
+            return False
 
         try:
             json_output, _ = parse_data_to_json(raw_text, hash)
         except Exception as e:
             logger.error(f"Failed to parse Hugging Face data: {type(e).__name__} - {e}")
             logger.exception("Full traceback:")
-            return
+            return False
 
         # 檢查解析結果
         if not json_output or 'papers' not in json_output:
             logger.error("No papers found in parsed data")
-            return
+            return False
 
         logger.info(f'update huggingface: {json_output["date"]} with papers: {len(json_output.get("papers", []))}')
 
         for paper in json_output['papers']:
-            existing_paper = get_paper(conn, paper['id'])
-            if not existing_paper:
-                paper_id = paper.get('id', 'unknown')
+            paper_id = paper.get('id', 'unknown')
+
+            if should_skip_paper(get_paper(conn, paper_id), paper_id, MAX_RETRY):
+                continue
+
+            try:
+                # PDF 於此處按需下載：只有真正要處理的論文才下載，
+                # 且下載失敗會走進下方的失敗記錄流程而非被靜默略過
+                pdf_path = download_pdf(paper['pdf_link'], f"./paper_pdf/{paper_id}.pdf")
+                if not pdf_path:
+                    raise RuntimeError(f"PDF download failed: {paper['pdf_link']}")
+                paper['local_pdf'] = pdf_path
+
+                _, docs = load_paper(pdf_path)
+                summary_usage = []
                 try:
-                    pdf_path = f"./paper_pdf/{paper_id}.pdf"
-                    if not os.path.exists(pdf_path):
-                        logger.error(f"PDF file not found for paper {paper_id}: {pdf_path}")
-                        continue
+                    llm_res = sumarize_paper(docs, paper['title'], usage_sink=summary_usage)
+                finally:
+                    # 失敗（例如解析錯誤）時 LLM 費用也已發生，一樣要記錄
+                    record_usages_safely(conn, paper_id, 'summary', summary_usage)
+                logger.info(json.dumps(llm_res, ensure_ascii=False))
+                res = json_to_md(llm_res, paper['pdf_link'], link=paper['link'],
+                                 project_page=paper.get('project_page'),
+                                 github_repo=paper.get('github_repo'))
 
-                    texts, docs = load_paper(pdf_path)
-                    llm_res = sumarize_paper(texts, docs, paper['title'])
-                    logger.info(json.dumps(llm_res, ensure_ascii=False))
-                    print(llm_res)
-                    res = json_to_md(llm_res, paper['link'], paper['pdf_link'])
+                paper['summary'] = json.dumps(llm_res, ensure_ascii=False)
+                # 先正規化再存，確保與 Zulip 實際使用的 topic 一致，否則問答查不到論文
+                zulip_topic = normalize_topic(f'{json_output["date"]} {llm_res["短標題"]}')
+                if zulip:
+                    post_to_zulip(zulip_topic, res)
+                paper['zulip_topic'] = zulip_topic
+                paper['status'] = 'completed'
 
-                    paper['summary'] = json.dumps(llm_res, ensure_ascii=False)
-                    zulip_topic = f'{json_output["date"]} {llm_res["短標題"]}'
-                    if zulip:
-                        post_to_zulip(zulip_topic, res)
-                    paper['zulip_topic'] = zulip_topic
+                insert_paper(conn, paper)
+                logger.info(f"Successfully processed paper: {paper_id}")
+            except KeyError as e:
+                _record_failure(conn, paper, paper_id, f"Missing required field: {e}")
+            except ValueError as e:
+                _record_failure(conn, paper, paper_id, f"Invalid data format: {e}")
+            except Exception as e:
+                logger.exception("Full traceback:")
+                _record_failure(conn, paper, paper_id, f"{type(e).__name__} - {e}")
 
-                    insert_paper(conn, paper)
-                    logger.info(f"Successfully processed paper: {paper_id}")
-                except FileNotFoundError as e:
-                    logger.error(f"PDF file not found for paper {paper_id}: {e}")
-                except KeyError as e:
-                    logger.error(f"Missing required field for paper {paper_id}: {e}")
-                except ValueError as e:
-                    logger.error(f"Invalid data format for paper {paper_id}: {e}")
-                except Exception as e:
-                    logger.error(f"Failed to process paper {paper_id}: {type(e).__name__} - {e}")
-                    logger.exception("Full traceback:")
-        
+        return True
+
+
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Fetch daily papers and summarize content.")
-    parser.add_argument('--zulip', type=bool, help='disable zulip', default=True)
+    parser.add_argument('--zulip', action=argparse.BooleanOptionalAction, default=True,
+                        help='是否發布到 Zulip（使用 --no-zulip 停用）')
     # parser.add_argument('--notify', action='store_true', help='Send analysis report to line notify')        
     # parser.add_argument('--warpcast', action='store_true', help='post analysis report to warpcast')        
     # parser.add_argument('--tickers', type=str, nargs='+', default=['BTCUSD', 'ETHUSD', 'SOLUSD'], help='A list of ticker to fetch and analyze')
@@ -230,8 +156,9 @@ if __name__ == "__main__":
 
     while True:
         try:
-            update_paper(args.zulip)
-            logger.info('Update cycle completed successfully')
+            if update_paper(args.zulip):
+                mark_cycle_done()
+                logger.info('Update cycle completed successfully')
         except KeyboardInterrupt:
             logger.info("Received keyboard interrupt, shutting down gracefully...")
             break

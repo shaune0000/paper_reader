@@ -5,6 +5,9 @@ venv
 screenshots
 __pycache__
 *test*
+# 測試程式碼要納入版控，不受上面的 *test* 規則影響
+!tests/
+!tests/*.py
 reports
 .DS_Store
 .DS_Store?
@@ -16,5 +19,8 @@ embedding_db
 zulip
 read_paper.json
 .zuliprc
+md
 
+# 產出與備份
 md*.backup_*
+*.backup_*

@@ -1,9 +1,25 @@
-pypdf
-BeautifulSoup4
-tiktoken
-openai
-argparse
-langchain
-langchain-community
-faiss-cpu
-zulip
+# 核心 LLM / RAG
+langchain>=0.3,<0.4
+langchain-community>=0.3,<0.4
+langchain-core>=0.3,<0.4
+langchain-openai>=0.3,<0.4
+langchain-text-splitters>=0.3,<0.4
+openai>=1.59,<2
+tiktoken>=0.7,<1
+faiss-cpu>=1.8,<2
+
+# PDF 處理
+pypdf>=5.0,<6
+
+# 抓取 Hugging Face 每日論文
+requests>=2.31,<3
+beautifulsoup4>=4.12,<5
+
+# 發布到 Zulip
+zulip>=0.9,<1
+
+# 環境設定
+python-dotenv>=1.0,<2
+
+# 測試
+pytest>=8.0,<9

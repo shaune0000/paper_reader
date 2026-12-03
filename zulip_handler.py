@@ -1,16 +1,36 @@
 import threading
-from database import create_connection, get_paper_by_zulip_topic
+from database import (create_connection, get_paper_by_zulip_topic,
+                      get_paper_summary_usage, record_usages_safely)
+from formatting import format_cost_footer
+from health import build_status_report, is_authorized_dm, parse_admin_emails
 from gpt4o_technical_analyst import get_paper_embedding_db, answer_question
-import logging
+from logging_config import get_logger
 import zulip
 from datetime import datetime, timezone
 import re
 import os
 
-logger = logging.getLogger("Huggingface daily papers")
+logger = get_logger()
+
+# Zulip 伺服器端的 topic 長度上限；超過會被截斷
+MAX_TOPIC_LENGTH = 60
 
 # 初始化 Zulip 客戶端
 zulip_client = None
+
+
+def normalize_topic(topic):
+    """
+    將 topic 正規化成 Zulip 實際會使用的形式。
+
+    Zulip 會把超過 MAX_TOPIC_LENGTH 的 topic 截斷。若資料庫存的是未截斷的版本，
+    get_paper_by_zulip_topic() 就永遠比對不到，該篇論文的問答功能會直接失效。
+    因此發送前與寫入資料庫前都必須先經過這裡。
+    """
+    topic = ' '.join((topic or '').split())
+    if len(topic) > MAX_TOPIC_LENGTH:
+        topic = topic[:MAX_TOPIC_LENGTH].rstrip()
+    return topic
 
 try:
     # 從環境變數讀取是否禁用 SSL 驗證（用於自簽名證書）
@@ -30,6 +50,78 @@ except Exception as e:
     logger.error(f'Failed to initialize Zulip client: {type(e).__name__} - {e}')
     logger.error('Hint: If using self-signed SSL certificate, set ZULIP_INSECURE_SSL=true in .env')
 
+def _record_usages(paper_id, operation, usages):
+    """連線與寫入都包在保護內：連不上資料庫只會少記紀錄，不會讓已付費的答案送不出去。"""
+    if not usages:
+        return
+    try:
+        with create_connection() as conn:
+            record_usages_safely(conn, paper_id, operation, usages)
+    except Exception as e:
+        logger.error(f'Failed to open DB to record {operation} usage for {paper_id}: {type(e).__name__} - {e}')
+
+
+def answer_with_cost(paper_id, paper_title, question):
+    """
+    以 RAG 回答問題，記錄 embedding / 問答用量，並在答案後附上費用行。
+
+    順序是刻意的：先記錄新建 embedding 的用量，再查「本篇摘要」的加總，
+    第一次提問時剛建好的 embedding 費用才會出現在同一則回覆中。
+
+    Returns:
+        str | None: 回覆內容；找不到 embedding db 時回傳 None。
+            answer_question 的例外會往外拋（用量已先記錄）。
+    """
+    embedding_usage = []
+    db, _ = get_paper_embedding_db(paper_id, usage_sink=embedding_usage)
+    _record_usages(paper_id, 'embedding', embedding_usage)
+    if not db:
+        return None
+
+    qa_usage = []
+    try:
+        answer = answer_question(db, question, paper_title, usage_sink=qa_usage)
+    finally:
+        _record_usages(paper_id, 'qa', qa_usage)
+
+    try:
+        with create_connection() as conn:
+            summary_usage = get_paper_summary_usage(conn, paper_id)
+        return f'{answer}\n\n{format_cost_footer(summary_usage, qa_usage)}'
+    except Exception as e:
+        # 費用行只是附加資訊，失敗時照樣回答
+        logger.error(f'Failed to build cost footer for {paper_id}: {type(e).__name__} - {e}')
+        return answer
+
+
+def handle_private_message(msg, bot_email, admins):
+    """
+    處理私訊：admin 的一對一私訊回覆狀態報告，其餘一律不回覆。
+
+    非 admin 只記 info log（含 bot 看到的 email）：Zulip 限制 email 可見度時，bot 看到的是
+    假 email，管理者可依 log 修正 ADMIN_EMAILS。任何錯誤都不往外拋，避免監聽執行緒崩潰。
+
+    Returns:
+        bool: 是否已回覆
+    """
+    sender_email = msg.get('sender_email')
+    if not is_authorized_dm(msg, bot_email, admins):
+        logger.info(f'Ignoring private message from {sender_email!r} (not an admin one-to-one DM)')
+        return False
+    if zulip_client is None:
+        logger.warning('Zulip client not available, cannot reply to admin DM')
+        return False
+
+    try:
+        report = build_status_report()
+        zulip_client.send_message({'type': 'private', 'to': [sender_email], 'content': report})
+        logger.info(f'Sent status report to admin {sender_email!r}')
+        return True
+    except Exception as e:
+        logger.error(f'Failed to send status report to {sender_email!r}: {type(e).__name__} - {e}')
+        return False
+
+
 def post_to_zulip(topic, content):
     """
     發送訊息到 Zulip stream
@@ -48,7 +140,7 @@ def post_to_zulip(topic, content):
     request = {
         "type": "stream",
         "to": "Paper_Reader",
-        "topic": topic,
+        "topic": normalize_topic(topic),
         "content": content,
     }
 
@@ -77,6 +169,9 @@ def handle_zulip_messages():
         logger.error(f'Failed to get bot email: {e}')
         return
 
+    admins = parse_admin_emails(os.getenv('ADMIN_EMAILS'))
+    logger.info(f'Admin health check via DM: {len(admins)} admin(s) configured')
+
     def on_message(msg):
         nonlocal last_message_time
 
@@ -87,6 +182,10 @@ def handle_zulip_messages():
 
         # 更新最后处理的消息时间
         last_message_time = message_time
+
+        if msg['type'] == 'private':
+            handle_private_message(msg, bot_email, admins)
+            return
 
         if msg['type'] == 'stream':
             content = msg['content']
@@ -110,6 +209,10 @@ def handle_zulip_messages():
                         new_question = match.group(2).strip()
                     else:
                         new_question = content.split('```')[-1].strip()
+
+                    if not new_question:
+                        logger.warning(f'{topic}: 無法從訊息中解析出問題，略過')
+                        return
                 else:
                     logger.info(f'receive a message, but not the question for bot')
                     return
@@ -122,19 +225,13 @@ def handle_zulip_messages():
                     logger.warning(f'{topic}: {response}')
                     return
                 else:
-                    # 步骤2: 获取论文的嵌入数据库
-                    paper_id = paper['id']
+                    # 步骤2、3: 取得 embedding db、回答問題並附上費用
+                    # 只送出解析後的新問題，避免引用區塊（bot 上一則的完整摘要）汙染檢索
                     paper_title = paper['title']
-                    db, _ = get_paper_embedding_db(paper_id)
-                    
-                    if not db:
-                        response = f"無法取得此論文 '{paper_title}' 的embedding db。"
-                        logger.warning(f'{topic}: {response}')
+                    response = answer_with_cost(paper['id'], paper_title, new_question)
+                    if response is None:
+                        logger.warning(f"{topic}: 無法取得此論文 '{paper_title}' 的embedding db。")
                         return
-                    else:
-                        # 步骤3: 使用 answer_question 获取答案
-                        answer = answer_question(db, content, paper_title)
-                        response = answer #f"关于论文 '{paper_title}' 的回答：\n\n{answer}"
 
                 # 构造引用回复
                 # quoted_content = f"> {content}\n\n{response}"

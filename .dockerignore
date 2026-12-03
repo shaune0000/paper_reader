@@ -1,0 +1,24 @@
+# image 只放程式碼：機密與資料都由 docker-compose.yml 的 volumes 從主機對應進來
+.env
+.zuliprc
+*.db
+*.backup_*
+paper_pdf/
+embedding_db/
+md/
+log/
+huggingface_dailypaper/
+*.json
+
+# 開發用
+.git
+.gitignore
+venv/
+__pycache__/
+.pytest_cache/
+.superpowers/
+.claude/
+tests/
+docs/
+*.md
+.DS_Store
