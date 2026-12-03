@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from logging_config import get_logger
 
@@ -85,6 +85,7 @@ def create_table(conn):
     ''')
 
     conn.commit()
+    _ensure_usage_table(conn)
 
 def insert_paper(conn, paper):
     cursor = conn.cursor()
@@ -271,4 +272,97 @@ def get_papers_by_status(conn, status):
 
     results = cursor.fetchall()
     columns = [column[0] for column in cursor.description]
-    return [dict(zip(columns, row)) for row in results]    
+    return [dict(zip(columns, row)) for row in results]
+
+
+'''
+OpenAI 用量紀錄（usage_log）
+'''
+
+def _ensure_usage_table(conn):
+    """
+    建立 usage_log 表（若不存在）。
+
+    除了 create_table() 之外，寫入與查詢前也都會呼叫：Zulip 問答執行緒可能比主迴圈的
+    create_table() 更早碰到舊資料庫，不能因為缺表而拋出 no such table。
+    """
+    conn.execute('''
+    CREATE TABLE IF NOT EXISTS usage_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        paper_id TEXT,
+        operation TEXT,
+        model TEXT,
+        input_tokens INTEGER,
+        cached_input_tokens INTEGER,
+        output_tokens INTEGER,
+        cost_usd REAL,
+        created_at TEXT
+    )
+    ''')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_usage_paper_id ON usage_log(paper_id)')
+    conn.commit()
+
+
+def record_usage(conn, paper_id, operation, usage):
+    """
+    記錄一次 OpenAI 操作的用量。
+
+    Args:
+        operation: 'summary' / 'embedding' / 'qa'
+        usage: pricing.Usage；費用由單價表計算，模型不認得時存 NULL
+    """
+    _ensure_usage_table(conn)
+    conn.execute('''
+    INSERT INTO usage_log
+    (paper_id, operation, model, input_tokens, cached_input_tokens, output_tokens, cost_usd, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (
+        paper_id,
+        operation,
+        usage.model,
+        usage.input_tokens,
+        usage.cached_input_tokens,
+        usage.output_tokens,
+        usage.cost_usd,
+        datetime.now(timezone.utc).isoformat(),
+    ))
+    conn.commit()
+
+
+def record_usages_safely(conn, paper_id, operation, usages):
+    """逐筆記錄用量；任何錯誤只記 log，絕不讓摘要或問答因記錄失敗而失敗。"""
+    for usage in usages:
+        try:
+            record_usage(conn, paper_id, operation, usage)
+        except Exception as e:
+            logger.error(f"Failed to record {operation} usage for {paper_id}: {type(e).__name__} - {e}")
+
+
+def get_paper_summary_usage(conn, paper_id):
+    """
+    取得一篇論文「摘要」的用量加總：LLM（所有摘要嘗試，含失敗重試）與 embedding。
+
+    Returns:
+        dict | None: {'llm': {...} | None, 'embedding': {...} | None}，每項為
+            {'tokens': int, 'cost_usd': float | None}；任一筆費用為 NULL 時該項 cost_usd 為 None。
+            兩者皆無紀錄時回傳 None。
+    """
+    _ensure_usage_table(conn)
+    rows = conn.execute('''
+    SELECT operation,
+           SUM(input_tokens + output_tokens),
+           SUM(cost_usd),
+           COUNT(cost_usd) < COUNT(*)
+    FROM usage_log
+    WHERE paper_id = ? AND operation IN ('summary', 'embedding')
+    GROUP BY operation
+    ''', (paper_id,)).fetchall()
+
+    result = {'llm': None, 'embedding': None}
+    for operation, tokens, cost, has_unknown in rows:
+        key = 'llm' if operation == 'summary' else 'embedding'
+        result[key] = {'tokens': tokens, 'cost_usd': None if has_unknown else cost}
+
+    if result['llm'] is None and result['embedding'] is None:
+        return None
+    return result
