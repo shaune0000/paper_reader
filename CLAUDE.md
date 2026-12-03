@@ -35,7 +35,7 @@ python read_paper.py --json_file <path> --no-zulip
 
 ### Core Workflow
 1. **Fetching** (`grab_huggingface.py`): Gets the daily papers list from the HTML page, enriches each paper via the official HF API
-2. **Analysis** (`gpt4o_technical_analyst.py`): Uses GPT-4o-mini with LangChain to generate structured summaries with specific Chinese academic tone
+2. **Analysis** (`gpt4o_technical_analyst.py`): Uses gpt-6-luna with LangChain to generate structured summaries with specific Chinese academic tone (the filename predates the model switch)
 3. **Storage** (`database.py`): SQLite database tracks processed papers, their status and retry counts
 4. **Publishing** (`zulip_handler.py`): Posts summaries to Zulip and handles interactive Q&A via bot mentions
 
@@ -46,7 +46,7 @@ python read_paper.py --json_file <path> --no-zulip
 ### Data Flow
 ```
 Hugging Face HTML (paper IDs) + HF API (metadata) → JSON →
-per-paper PDF download → LangChain PDF processing → GPT-4o-mini summarization →
+per-paper PDF download → LangChain PDF processing → gpt-6-luna summarization →
 Markdown formatting → Zulip posting + SQLite storage →
 FAISS embeddings (for Q&A)
 ```
@@ -62,6 +62,7 @@ FAISS embeddings (for Q&A)
 - `download_pdf()`: retry logic (up to 10 retries), returns `''` on failure. Shared by both entry points
 
 **gpt4o_technical_analyst.py**:
+- LLM is `gpt-6-luna` (`pricing.LLM_MODEL`), a reasoning model: `ChatOpenAI` is built with `reasoning_effort='low'` and NO `temperature` (reasoning models may reject it; this is why `langchain-openai` must be >=0.3 — 0.2.x always sends temperature). Reasoning tokens are billed as output and are included in `completion_tokens`
 - `load_paper()`: Uses PyPDFLoader + CharacterTextSplitter (1000 char chunks, 200 overlap). Returns `(texts, pages)` — `texts` is for embeddings, `pages` for summarization
 - `sumarize_paper(docs, paper_title)`: Custom prompt for Taiwan academic style with structured output (標題, 短標題, 主題, 摘要, 分析, 結論). Papers over `MAX_CONTEXT_TOKENS` are condensed via map-reduce first
 - `get_paper_embedding_db()`: Creates/loads FAISS vector stores in `./embedding_db/`; always returns a tuple
@@ -94,7 +95,7 @@ FAISS embeddings (for Q&A)
 ### Configuration
 
 **Environment variables** (in `.env`, see `.env.example`):
-- `OPENAI_API_KEY`: Required for GPT-4o-mini
+- `OPENAI_API_KEY`: Required for gpt-6-luna and embeddings
 - `OPENAI_ORG_ID`: OpenAI organization ID
 - `MIN_SLEEP_SECONDS` / `MAX_SLEEP_SECONDS`: polling interval bounds
 - `ZULIP_INSECURE_SSL`: set to `true` only for self-signed certs in dev
