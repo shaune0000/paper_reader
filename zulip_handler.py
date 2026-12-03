@@ -1,5 +1,7 @@
 import threading
-from database import create_connection, get_paper_by_zulip_topic
+from database import (create_connection, get_paper_by_zulip_topic,
+                      get_paper_summary_usage, record_usages_safely)
+from formatting import format_cost_footer
 from gpt4o_technical_analyst import get_paper_embedding_db, answer_question
 from logging_config import get_logger
 import zulip
@@ -46,6 +48,41 @@ except FileNotFoundError:
 except Exception as e:
     logger.error(f'Failed to initialize Zulip client: {type(e).__name__} - {e}')
     logger.error('Hint: If using self-signed SSL certificate, set ZULIP_INSECURE_SSL=true in .env')
+
+def answer_with_cost(paper_id, paper_title, question):
+    """
+    以 RAG 回答問題，記錄 embedding / 問答用量，並在答案後附上費用行。
+
+    順序是刻意的：先記錄新建 embedding 的用量，再查「本篇摘要」的加總，
+    第一次提問時剛建好的 embedding 費用才會出現在同一則回覆中。
+
+    Returns:
+        str | None: 回覆內容；找不到 embedding db 時回傳 None。
+            answer_question 的例外會往外拋（用量已先記錄）。
+    """
+    embedding_usage = []
+    db, _ = get_paper_embedding_db(paper_id, usage_sink=embedding_usage)
+    with create_connection() as conn:
+        record_usages_safely(conn, paper_id, 'embedding', embedding_usage)
+    if not db:
+        return None
+
+    qa_usage = []
+    try:
+        answer = answer_question(db, question, paper_title, usage_sink=qa_usage)
+    finally:
+        with create_connection() as conn:
+            record_usages_safely(conn, paper_id, 'qa', qa_usage)
+
+    try:
+        with create_connection() as conn:
+            summary_usage = get_paper_summary_usage(conn, paper_id)
+        return f'{answer}\n\n{format_cost_footer(summary_usage, qa_usage)}'
+    except Exception as e:
+        # 費用行只是附加資訊，失敗時照樣回答
+        logger.error(f'Failed to build cost footer for {paper_id}: {type(e).__name__} - {e}')
+        return answer
+
 
 def post_to_zulip(topic, content):
     """
@@ -143,20 +180,13 @@ def handle_zulip_messages():
                     logger.warning(f'{topic}: {response}')
                     return
                 else:
-                    # 步骤2: 获取论文的嵌入数据库
-                    paper_id = paper['id']
+                    # 步骤2、3: 取得 embedding db、回答問題並附上費用
+                    # 只送出解析後的新問題，避免引用區塊（bot 上一則的完整摘要）汙染檢索
                     paper_title = paper['title']
-                    db, _ = get_paper_embedding_db(paper_id)
-                    
-                    if not db:
-                        response = f"無法取得此論文 '{paper_title}' 的embedding db。"
-                        logger.warning(f'{topic}: {response}')
+                    response = answer_with_cost(paper['id'], paper_title, new_question)
+                    if response is None:
+                        logger.warning(f"{topic}: 無法取得此論文 '{paper_title}' 的embedding db。")
                         return
-                    else:
-                        # 步骤3: 使用 answer_question 获取答案
-                        # 只送出解析後的新問題，避免引用區塊（bot 上一則的完整摘要）汙染檢索
-                        answer = answer_question(db, new_question, paper_title)
-                        response = answer #f"关于论文 '{paper_title}' 的回答：\n\n{answer}"
 
                 # 构造引用回复
                 # quoted_content = f"> {content}\n\n{response}"

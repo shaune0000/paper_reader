@@ -67,6 +67,7 @@ FAISS embeddings (for Q&A)
 - `get_paper_embedding_db()`: Creates/loads FAISS vector stores in `./embedding_db/`; always returns a tuple
 - `answer_question()`: RAG-based Q&A using similarity search
 - All chains use LCEL (`prompt | llm | StrOutputParser()`), not the deprecated `load_*_chain` + `chain.run()`
+- `sumarize_paper()` / `answer_question()` / `get_paper_embedding_db()` take an optional `usage_sink` list and append `pricing.Usage` records to it. LLM tokens come from `get_openai_callback()` (exact, covers the map phase's `batch()` threads); embedding tokens are counted with tiktoken `cl100k_base` because `OpenAIEmbeddings` reports no usage. Usage is appended in `finally`, so it is reported even when parsing fails — the money is already spent
 
 **database.py**:
 - Context manager pattern for SQLite connections
@@ -74,15 +75,21 @@ FAISS embeddings (for Q&A)
 - `get_paper()` / `get_paper_by_zulip_topic()`: return dicts, not raw rows
 - `should_skip_paper()`: the retry gate — skips completed papers and those past the retry limit
 - `record_paper_failure()`: upserts a failed record and increments retry_count (papers are not in the DB before their first success, so a plain UPDATE would be a no-op)
+- `usage_log` table: one row per OpenAI operation (`operation` = `summary` / `embedding` / `qa`) with tokens and `cost_usd` (NULL for models missing from the price table). It is created on demand by every reader/writer, because the Zulip thread may touch an old DB before `create_table()` runs
+- `record_usages_safely()`: the only way callers write usage — it swallows every error so recording can never fail a summary or an answer
+- `get_paper_summary_usage()`: per-paper totals of all summary attempts (including failed retries) plus embedding; a NULL cost makes that total unknown rather than silently smaller
 
 **zulip_handler.py**:
 - Background thread listens for bot mentions (`@_**PaperReaderBot` or `@**PaperReaderBot**`)
 - Extracts questions from quote blocks; only the extracted question goes to the RAG chain, never the raw message
 - `normalize_topic()`: topics MUST pass through this before being sent AND before being stored, otherwise Zulip's 60-char truncation breaks the topic → paper lookup
 - Matches Zulip topic to paper, retrieves embedding DB, answers via RAG
+- `answer_with_cost()`: answers, records embedding/qa usage, and appends the cost footer (本篇摘要 / 本次問答). Embeddings are still built lazily on the first question, and that cost counts toward 本篇摘要 — so the embedding usage is recorded before the summary total is read
 - Posts quoted replies with @mentions
 
-**formatting.py** / **logging_config.py**: shared Markdown formatting and logger setup used by both entry points. `json_to_md()` link line order: `[huggingface]`, `[pdf]`, `[project page]`, `[github]`; empty links are omitted
+**pricing.py**: OpenAI price table (USD / 1M tokens) and the `Usage` dataclass. Prices are hard-coded and MUST be updated by hand when OpenAI changes them; unknown models yield `cost_usd = None`, never 0
+
+**formatting.py** / **logging_config.py**: shared Markdown formatting and logger setup used by both entry points. `json_to_md()` link line order: `[huggingface]`, `[pdf]`, `[project page]`, `[github]`; empty links are omitted. `format_cost_footer()` builds the Q&A cost footer
 
 ### Configuration
 
@@ -108,7 +115,8 @@ FAISS embeddings (for Q&A)
 pytest tests/ -q
 ```
 Tests cover the retry state machine, HTML/API parsing (including the API-unavailable fallback),
-Markdown formatting, and topic normalization. They never hit the network or OpenAI.
+Markdown formatting, topic normalization, and token/cost tracking. They never hit the network or OpenAI:
+LLMs are replaced with `GenericFakeChatModel`, and tiktoken encodings are monkeypatched (they download on first use).
 
 ### Error Handling
 - PDF download failures are logged to `log/error.log` with timestamps

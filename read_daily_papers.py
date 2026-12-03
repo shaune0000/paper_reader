@@ -7,7 +7,7 @@ from logging_config import setup_logger
 from grab_huggingface import fetch_huggingface_dailypapers, parse_data_to_json, download_pdf
 from gpt4o_technical_analyst import sumarize_paper, load_paper
 from database import (create_connection, create_table, insert_paper, get_paper,
-                      record_paper_failure, should_skip_paper)
+                      record_paper_failure, record_usages_safely, should_skip_paper)
 from formatting import json_to_md
 from zulip_handler import post_to_zulip, handle_zulip_messages, normalize_topic
 
@@ -101,7 +101,12 @@ def update_paper(zulip):
                 paper['local_pdf'] = pdf_path
 
                 _, docs = load_paper(pdf_path)
-                llm_res = sumarize_paper(docs, paper['title'])
+                summary_usage = []
+                try:
+                    llm_res = sumarize_paper(docs, paper['title'], usage_sink=summary_usage)
+                finally:
+                    # 失敗（例如解析錯誤）時 LLM 費用也已發生，一樣要記錄
+                    record_usages_safely(conn, paper_id, 'summary', summary_usage)
                 logger.info(json.dumps(llm_res, ensure_ascii=False))
                 res = json_to_md(llm_res, paper['pdf_link'], link=paper['link'],
                                  project_page=paper.get('project_page'),
