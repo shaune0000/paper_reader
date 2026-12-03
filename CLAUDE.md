@@ -172,7 +172,7 @@ both completion status and retry count, not merely existence
 **LangChain prompt engineering**: The summarization prompt in `sumarize_paper()` defines the specific academic tone and structure. Key requirements:
 - Taiwan usage (台灣用語)
 - Academic but slightly witty/sarcastic tone
-- Structured output with 6 fields
+- Structured output with 6 fields, with explicit length limits (主題 3–5 keywords; 摘要 exactly 5 points ≤35 chars each; 分析 ≤150 chars; 結論 ≤100 chars). gpt-6-luna writes ~3x longer without them, which forces readers to click 顯示更多 in Zulip; the limits match the old gpt-4o-mini output
 - Focus on purpose, methods, contributions, contradictions, future directions
 
 **Zulip bot interaction**: Bot only responds to messages that quote it. Uses regex to extract the new question from the quoted content, and only that extracted question is passed to `answer_question()` — passing the whole message would feed the bot's own previous summary back into the retrieval

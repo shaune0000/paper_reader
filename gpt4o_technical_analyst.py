@@ -202,10 +202,10 @@ def sumarize_paper(docs, paper_title, usage_sink=None):
     response_schemas = [
         ResponseSchema(name="標題", description="文本標題"),
         ResponseSchema(name="短標題", description="40個字元內的短標題"),
-        ResponseSchema(name="主題", description="列出文檔的主要主題"),
-        ResponseSchema(name="摘要", description="條列出關鍵點摘要", type="List[string]"),
-        ResponseSchema(name="分析", description="提供對文檔內容的簡短分析"),
-        ResponseSchema(name="結論", description="總結文檔的主要結論或建議"),
+        ResponseSchema(name="主題", description="3 到 5 個關鍵詞，以頓號分隔，不要寫成句子"),
+        ResponseSchema(name="摘要", description="剛好 5 點，每點不超過 35 字的短句", type="List[string]"),
+        ResponseSchema(name="分析", description="一段簡短分析，150 字以內"),
+        ResponseSchema(name="結論", description="一段結論或建議，100 字以內"),
     ]
     output_parser = StructuredOutputParser.from_response_schemas(response_schemas)
     format_instructions = output_parser.get_format_instructions()
@@ -213,7 +213,7 @@ def sumarize_paper(docs, paper_title, usage_sink=None):
     system_template = """
         你是一個專業的科學家、文檔分析助手並閱讀了很多論文。
         你的任務是閱讀提供的文本，並以台灣用語生成一個結構化的摘要和分析。
-        你能夠提供正確且豐富的訊息，也能夠分析、列表及總結這篇論文的內容。
+        你能夠精準地分析、列表及總結這篇論文的內容。
         所有的資訊都是基於這篇論文"{title}"的內容而闡述。
 
         % 回應的語氣:
@@ -224,9 +224,17 @@ def sumarize_paper(docs, paper_title, usage_sink=None):
 
         % 回應的規格:
 
-        - 回應簡潔、清晰且信息豐富
+        - 回應簡潔、清晰，只保留最關鍵的資訊
         - 特別注意與標題 "{title}" 相關的內容
         - 不要用表情符號回應
+
+        % 篇幅限制（嚴格遵守，讀者要在聊天室中不展開就能看完）:
+
+        - 主題：3 到 5 個關鍵詞，以頓號分隔，不要寫成句子
+        - 摘要：剛好 5 點，每點不超過 35 字，不要列出詳細數據或公式
+        - 分析：一段，150 字以內
+        - 結論：一段，100 字以內
+        - 下方「回應的內容」是思考方向，挑最重要的寫進上述篇幅，不必逐項涵蓋
 
         % 回應的內容:
 
