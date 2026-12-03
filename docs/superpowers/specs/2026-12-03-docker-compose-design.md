@@ -56,10 +56,12 @@
 ## 驗證
 
 - 在本機 `docker compose build` 成功。
-- 用 `--no-zulip` 啟動容器（compose 的 command override），確認以下幾點，驗證完即停止：
-  - 程式能正常 import
-  - 會讀寫掛載進來的 `papers.db` 與 `log/`
-  - 不會連網下載 tiktoken 編碼檔
+- 不在本機啟動真正的服務迴圈：它會抓 HF、呼叫 OpenAI（花錢），還會寫入本機的 `papers.db`。
+  改在 scratchpad 的專案副本中驗證：放入假的 `.env`、`.zuliprc` 與空的 `papers.db`，
+  用 `docker compose run --rm` 執行檢查腳本，確認以下幾點：
+  - 所有模組都能 import
+  - 容器內寫入 `papers.db` 與 `log/` 後，主機上的對應檔案確實有變化
+  - 在不連網的情況下（`--network none`），tiktoken 兩種編碼都能載入
 - image 內沒有 `.env`、`.zuliprc`、`papers.db`。
 
 ## 留給實作者
