@@ -38,8 +38,14 @@ secrets stay in the project directory on the host and are mapped into `/app` by 
 (`papers.db`, `paper_pdf/`, `embedding_db/`, `md/`, `log/`, `huggingface_dailypaper/`, `.zuliprc` read-only, `.env` via `env_file`).
 The image contains code only (see `.dockerignore`) and has the tiktoken encodings baked in, so it needs no download at runtime.
 
-**Prerequisite**: `papers.db` and `.zuliprc` MUST already exist on the host. If a mapped single file is missing,
-Docker silently creates a *directory* with that name and the app fails at runtime.
+**Prerequisite**: `papers.db` and `.zuliprc` MUST already exist on the host. Their mounts use
+`create_host_path: false`, so if one is missing `docker compose up` fails with "bind source path does not exist"
+(without it, Docker would silently create a *directory* of that name). Only the file `papers.db` is mounted, not its
+directory, so SQLite's rollback journal lives in the container layer — do not switch the DB to WAL mode.
+
+The image sets `STOPSIGNAL SIGINT`: Python as PID 1 ignores SIGTERM, which made every `down`/redeploy end in SIGKILL
+(possibly between posting to Zulip and writing the DB → duplicate post on restart). SIGINT hits the main loop's
+`KeyboardInterrupt` handler and exits cleanly.
 
 ```bash
 docker compose up -d --build          # build and start (restart: unless-stopped replaces screen)
