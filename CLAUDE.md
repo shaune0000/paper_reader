@@ -56,8 +56,9 @@ FAISS embeddings (for Q&A)
 **grab_huggingface.py**:
 - Fetches HTML from huggingface.co/papers and hashes it (SHA256) for the cache filename
 - `extract_papers_from_html()`: Takes only the stable parts of the page — the `/papers/{id}` links in `<article><h3>`, plus comment counts
-- `fetch_paper_metadata()`: Fills in title/authors/summary/upvotes/publishedAt from `https://huggingface.co/api/papers/{id}`. The page is SSR + client hydration, so authors and abstracts are largely absent from static HTML — do not go back to CSS-class selectors for those fields
+- `fetch_paper_metadata()`: Fills in title/authors/summary/upvotes/publishedAt and `project_page`/`github_repo` (from `projectPage`/`githubRepo`) from `https://huggingface.co/api/papers/{id}`. The page is SSR + client hydration, so authors and abstracts are largely absent from static HTML — do not go back to CSS-class selectors for those fields
 - `parse_html_to_json()` is pure parsing; it does NOT download PDFs
+- `resolve_project_links(paper, paper_id)`: for the JSON-file path; uses the entry's own `project_page`/`github_repo` if present, else queries the HF API. Returns `(None, None)` on any failure — missing links must never fail a paper. Only the HF API is trusted as a source (no scraping PDFs/abstracts for repo URLs)
 - `download_pdf()`: retry logic (up to 10 retries), returns `''` on failure. Shared by both entry points
 
 **gpt4o_technical_analyst.py**:
@@ -81,7 +82,7 @@ FAISS embeddings (for Q&A)
 - Matches Zulip topic to paper, retrieves embedding DB, answers via RAG
 - Posts quoted replies with @mentions
 
-**formatting.py** / **logging_config.py**: shared Markdown formatting and logger setup used by both entry points
+**formatting.py** / **logging_config.py**: shared Markdown formatting and logger setup used by both entry points. `json_to_md()` link line order: `[huggingface]`, `[pdf]`, `[project page]`, `[github]`; empty links are omitted
 
 ### Configuration
 

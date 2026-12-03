@@ -103,7 +103,9 @@ def update_paper(zulip):
                 _, docs = load_paper(pdf_path)
                 llm_res = sumarize_paper(docs, paper['title'])
                 logger.info(json.dumps(llm_res, ensure_ascii=False))
-                res = json_to_md(llm_res, paper['pdf_link'], link=paper['link'])
+                res = json_to_md(llm_res, paper['pdf_link'], link=paper['link'],
+                                 project_page=paper.get('project_page'),
+                                 github_repo=paper.get('github_repo'))
 
                 paper['summary'] = json.dumps(llm_res, ensure_ascii=False)
                 # 先正規化再存，確保與 Zulip 實際使用的 topic 一致，否則問答查不到論文

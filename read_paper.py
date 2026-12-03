@@ -10,7 +10,7 @@ from gpt4o_technical_analyst import sumarize_paper, load_paper
 from database import (create_connection, create_table, insert_paper, get_paper,
                       record_paper_failure, should_skip_paper)
 from formatting import json_to_md
-from grab_huggingface import download_pdf
+from grab_huggingface import download_pdf, resolve_project_links
 from zulip_handler import post_to_zulip, normalize_topic
 
 #
@@ -154,7 +154,10 @@ def read_paper(zulip, papers_data):
                 _, docs = load_paper(pdf_filename)
                 llm_res = sumarize_paper(docs, paper['title'])
                 logger.info(json.dumps(llm_res, ensure_ascii=False))
-                md_content = json_to_md(llm_res, paper['pdf_link'])
+                # 連結只是附加資訊：查不到時 resolve_project_links 回傳 (None, None)，不會拋例外
+                project_page, github_repo = resolve_project_links(paper, paper_id)
+                md_content = json_to_md(llm_res, paper['pdf_link'],
+                                        project_page=project_page, github_repo=github_repo)
 
                 md_file = write_md_file(paper_id, md_content)
 
