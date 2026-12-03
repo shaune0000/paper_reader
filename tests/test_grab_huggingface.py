@@ -1,5 +1,5 @@
 import grab_huggingface
-from grab_huggingface import extract_papers_from_html, parse_html_to_json
+from grab_huggingface import extract_papers_from_html, parse_html_to_json, resolve_project_links
 
 
 HTML = '''
@@ -83,3 +83,65 @@ def test_empty_page_yields_no_papers(monkeypatch):
     result = parse_html_to_json('<html><body></body></html>')
 
     assert result['papers'] == []
+
+
+def test_project_links_are_filled_from_api(monkeypatch):
+    monkeypatch.setattr(grab_huggingface, 'fetch_paper_metadata',
+                        lambda pid: {'projectPage': 'https://a.github.io/x/',
+                                     'githubRepo': 'https://github.com/a/x'})
+
+    paper = parse_html_to_json(HTML)['papers'][0]
+
+    assert paper['project_page'] == 'https://a.github.io/x/'
+    assert paper['github_repo'] == 'https://github.com/a/x'
+
+
+def test_project_links_none_when_api_lacks_keys(monkeypatch):
+    """舊論文的 API 回應可能完全沒有這兩個鍵。"""
+    monkeypatch.setattr(grab_huggingface, 'fetch_paper_metadata', lambda pid: {'title': 't'})
+
+    paper = parse_html_to_json(HTML)['papers'][0]
+
+    assert paper['project_page'] is None
+    assert paper['github_repo'] is None
+
+
+def test_project_links_none_when_api_unavailable(monkeypatch):
+    monkeypatch.setattr(grab_huggingface, 'fetch_paper_metadata', lambda _: None)
+
+    paper = parse_html_to_json(HTML)['papers'][0]
+
+    assert paper['project_page'] is None
+    assert paper['github_repo'] is None
+
+
+def test_resolve_uses_json_fields_without_api(monkeypatch):
+    def boom(_):
+        raise AssertionError('API should not be called')
+    monkeypatch.setattr(grab_huggingface, 'fetch_paper_metadata', boom)
+
+    assert resolve_project_links({'github_repo': 'https://github.com/a/x'}, '1') == \
+        (None, 'https://github.com/a/x')
+
+
+def test_resolve_queries_api_when_json_lacks_fields(monkeypatch):
+    monkeypatch.setattr(grab_huggingface, 'fetch_paper_metadata',
+                        lambda pid: {'projectPage': 'PP', 'githubRepo': 'GH'})
+
+    assert resolve_project_links({}, '1') == ('PP', 'GH')
+
+
+def test_resolve_returns_none_when_api_unavailable(monkeypatch):
+    """JSON 模式的論文不一定在 HF 上，查不到只是不顯示連結。"""
+    monkeypatch.setattr(grab_huggingface, 'fetch_paper_metadata', lambda _: None)
+
+    assert resolve_project_links({}, '1') == (None, None)
+
+
+def test_resolve_swallows_unexpected_errors(monkeypatch):
+    """取連結失敗絕不可讓論文處理失敗。"""
+    def boom(_):
+        raise RuntimeError('x')
+    monkeypatch.setattr(grab_huggingface, 'fetch_paper_metadata', boom)
+
+    assert resolve_project_links({}, '1') == (None, None)

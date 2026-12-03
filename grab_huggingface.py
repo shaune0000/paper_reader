@@ -127,6 +127,31 @@ def fetch_paper_metadata(paper_id):
     return None
 
 
+def resolve_project_links(paper, paper_id):
+    """
+    取得論文的 project page 與 GitHub repo 連結，供 read_paper.py 的 JSON 模式使用。
+
+    JSON 條目已帶任一欄位就直接採用；否則向 HF API 補查。連結只是附加資訊，
+    查不到或發生任何錯誤都回傳 (None, None)，絕不讓論文處理因此失敗。
+
+    Returns:
+        tuple: (project_page, github_repo)
+    """
+    if 'project_page' in paper or 'github_repo' in paper:
+        return paper.get('project_page'), paper.get('github_repo')
+
+    try:
+        metadata = fetch_paper_metadata(paper_id)
+    except Exception as e:
+        logger.warning(f"Failed to resolve project links for paper {paper_id}: {type(e).__name__} - {e}")
+        return None, None
+
+    if not metadata:
+        logger.warning(f"No HF metadata for paper {paper_id}; project links omitted")
+        return None, None
+    return metadata.get('projectPage'), metadata.get('githubRepo')
+
+
 def extract_papers_from_html(html_content):
     """
     從每日論文頁面的 HTML 取出論文 ID 與標題。
@@ -190,6 +215,8 @@ def parse_html_to_json(html_content):
             paper['publishedAt'] = metadata.get('submittedOnDailyAt') or metadata.get('publishedAt')
             paper['summary'] = metadata.get('summary')
             paper['upvotes'] = metadata.get('upvotes', 0)
+            paper['project_page'] = metadata.get('projectPage')
+            paper['github_repo'] = metadata.get('githubRepo')
             if paper['publishedAt']:
                 published_dates.append(paper['publishedAt'][:10])
         else:
@@ -200,6 +227,8 @@ def parse_html_to_json(html_content):
             paper.setdefault('summary', None)
             paper.setdefault('upvotes', 0)
             paper.setdefault('comments', 0)
+            paper.setdefault('project_page', None)
+            paper.setdefault('github_repo', None)
 
     date = max(published_dates) if published_dates else str(datetime.now().date())
 
